@@ -1,0 +1,70 @@
+# Default configuration for Standard 2D U-Net MSD Task07 Pancreas Baseline
+
+paths:
+  # Override via CLI (--data-root) or environment variable MSD_DATA_ROOT
+  data_root: "./data/Task07_Pancreas"
+  # Output directory for checkpoints, logs, splits, and evaluations (e.g. /kaggle/working/results)
+  output_dir: "./outputs/baseline_unet"
+  splits_file: "splits.json"
+
+model:
+  in_channels: 1
+  num_classes: 3
+  base_channels: 32
+
+data:
+  # Experimental initial HU clipping range (revise after running scripts/inspect_dataset.py)
+  clip_hu: true
+  hu_min: -200.0
+  hu_max: 300.0
+  # Options: "zscore", "minmax", "none"
+  normalization: "zscore"
+  # Native spatial resolution is preserved when null.
+  # Set [H, W] (e.g. [512, 512]) only if scans have mismatched axial dimensions.
+  target_slice_size: null
+  # DataLoader settings
+  batch_size: 2
+  num_workers: 2
+  pin_memory: true
+  # Max 3D volumes cached in RAM per worker process
+  volume_cache_size: 4
+
+augmentation:
+  enabled: true
+  horizontal_flip_prob: 0.5
+  vertical_flip_prob: 0.0
+  rotate_90_prob: 0.5
+
+splitting:
+  seed: 42
+  train_ratio: 0.70
+  val_ratio: 0.15
+  test_ratio: 0.15
+  stratify_by_mass: true
+
+loss:
+  ce_weight: 1.0
+  dice_weight: 1.0
+  foreground_classes: [1, 2]
+  dice_smooth: 1.0e-5
+  ignore_absent_targets: true
+
+training:
+  seed: 42
+  epochs: 100
+  learning_rate: 0.001
+  weight_decay: 0.0
+  use_amp: true
+  early_stopping_patience: 15
+  min_delta: 1.0e-4
+  scheduler:
+    type: "reduce_on_plateau"  # "reduce_on_plateau", "cosine", or "none"
+    factor: 0.5
+    patience: 5
+    min_lr: 1.0e-6
+
+evaluation:
+  batch_size: 8
+  save_nifti_predictions: true
+  save_visualizations: true
+  max_visualizations: 10

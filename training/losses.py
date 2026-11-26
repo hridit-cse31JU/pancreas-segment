@@ -1,0 +1,127 @@
+"""Segmentation loss functions for 3-class pancreatic CT segmentation.
+
+Designed for models returning raw logits of shape ``(B, C, H, W)`` without
+Softmax applied internally.
+"""
+
+from typing import Iterable, Optional, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class MulticlassCrossEntropyLoss(nn.Module):
+    """Standard pixel-wise multiclass Cross-Entropy loss on raw logits."""
+
+    def __init__(self, weight: Optional[torch.Tensor] = None) -> None:
+        super().__init__()
+        self.ce = nn.CrossEntropyLoss(weight=weight)
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Compute Cross-Entropy loss.
+
+        Args:
+            logits: Raw logits of shape ``(B, C, H, W)``.
+            targets: Integer class labels of shape ``(B, H, W)`` with ``torch.long``.
+        """
+        return self.ce(logits, targets.long())
+
+
+class ForegroundSoftDiceLoss(nn.Module):
+    """Multiclass Soft Dice loss computed exclusively over foreground classes.
+
+    Excludes background (class 0) by default so background voxels do not
+    dominate pancreatic and tumor foreground gradients.
+    """
+
+    def __init__(
+        self,
+        foreground_classes: Iterable[int] = (1, 2),
+        smooth: float = 1e-5,
+        ignore_absent_targets: bool = True,
+    ) -> None:
+        super().__init__()
+        self.foreground_classes = tuple(int(c) for c in foreground_classes)
+        if not self.foreground_classes:
+            raise ValueError("foreground_classes must contain at least one class index.")
+        self.smooth = float(smooth)
+        self.ignore_absent_targets = bool(ignore_absent_targets)
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Compute mean foreground Soft Dice loss (1 - Dice).
+
+        Safely handles batches where one or more foreground classes have zero
+        target pixels so the returned loss is always finite.
+        """
+        probs = F.softmax(logits, dim=1)
+        targets_long = targets.long()
+
+        dice_losses = []
+        for cls_idx in self.foreground_classes:
+            if cls_idx >= probs.shape[1]:
+                raise ValueError(
+                    f"Foreground class index {cls_idx} exceeds logits channels ({probs.shape[1]})."
+                )
+            pred_c = probs[:, cls_idx, :, :]
+            target_c = (targets_long == cls_idx).to(dtype=probs.dtype)
+
+            target_sum = target_c.sum()
+            if self.ignore_absent_targets and target_sum.item() == 0.0:
+                continue
+
+            intersection = (pred_c * target_c).sum()
+            pred_sum = pred_c.sum()
+            denom = pred_sum + target_sum + self.smooth
+            dice_c = (2.0 * intersection + self.smooth) / denom.clamp_min(1e-8)
+            dice_losses.append(1.0 - dice_c)
+
+        if not dice_losses:
+            # Differentiable zero tensor when batch contains only background
+            return logits.sum() * 0.0
+
+        return torch.stack(dice_losses).mean()
+
+
+class CombinedCEDiceLoss(nn.Module):
+    """Weighted combination of Multiclass Cross-Entropy and Foreground Soft Dice loss."""
+
+    def __init__(
+        self,
+        ce_weight: float = 1.0,
+        dice_weight: float = 1.0,
+        foreground_classes: Sequence[int] = (1, 2),
+        dice_smooth: float = 1e-5,
+        ignore_absent_targets: bool = True,
+        ce_class_weights: Optional[torch.Tensor] = None,
+    ) -> None:
+        super().__init__()
+        self.ce_weight = float(ce_weight)
+        self.dice_weight = float(dice_weight)
+        self.ce_loss = MulticlassCrossEntropyLoss(weight=ce_class_weights)
+        self.dice_loss = ForegroundSoftDiceLoss(
+            foreground_classes=foreground_classes,
+            smooth=dice_smooth,
+            ignore_absent_targets=ignore_absent_targets,
+        )
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Compute ``ce_weight * CE + dice_weight * ForegroundSoftDice``."""
+        loss = logits.new_tensor(0.0)
+        if self.ce_weight > 0.0:
+            loss = loss + self.ce_weight * self.ce_loss(logits, targets)
+        if self.dice_weight > 0.0:
+            loss = loss + self.dice_weight * self.dice_loss(logits, targets)
+        return loss
+
+
+def build_loss_from_config(config: dict) -> CombinedCEDiceLoss:
+    """Instantiate CombinedCEDiceLoss from the project YAML config."""
+    loss_cfg = config.get("loss", {})
+    return CombinedCEDiceLoss(
+        ce_weight=float(loss_cfg.get("ce_weight", 1.0)),
+        dice_weight=float(loss_cfg.get("dice_weight", 1.0)),
+        foreground_classes=tuple(loss_cfg.get("foreground_classes", [1, 2])),
+        dice_smooth=float(loss_cfg.get("dice_smooth", 1e-5)),
+        ignore_absent_targets=bool(loss_cfg.get("ignore_absent_targets", True)),
+    )

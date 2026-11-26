@@ -1,0 +1,68 @@
+# Medical imaging datasets & NIfTI files (never commit patient scans or masks)
+*.nii
+*.nii.gz
+*.tar
+*.tar.gz
+*.zip
+*.aria2
+Task07_Pancreas/
+data/Task07_Pancreas/
+
+# Model checkpoints & experiment outputs
+*.pth
+*.pt
+*.ckpt
+outputs/
+results/
+checkpoints/
+logs/
+visualizations/
+*.png
+*.jpg
+*.csv
+!configs/*.csv
+
+# Generated split files if dataset-local paths differ (keep or exclude as preferred;
+# uncomment below if you want splits.json tracked in git)
+# splits.json
+
+# Python & IDE caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
