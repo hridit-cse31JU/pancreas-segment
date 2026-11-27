@@ -2,6 +2,7 @@
 
 from data.dataset import (
     PancreasSliceDataset,
+    PatientGroupedBatchSampler,
     create_dataloaders,
     summarize_slice_distribution,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "PreprocessConfig",
     "SynchronizedAugmentor",
     "PancreasSliceDataset",
+    "PatientGroupedBatchSampler",
     "create_dataloaders",
     "summarize_slice_distribution",
     "extract_axial_slice",

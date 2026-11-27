@@ -1,13 +1,14 @@
-"""Memory-conscious PyTorch Dataset and DataLoader builders for 2D axial CT slices."""
+"""Memory-conscious PyTorch Dataset, patient-grouped BatchSampler, and DataLoader builders."""
 
 from collections import OrderedDict
+import math
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Iterator, Optional, Tuple
 
 import nibabel as nib
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler, get_worker_info
 
 from data.preprocessing import (
     PreprocessConfig,
@@ -62,6 +63,8 @@ class PancreasSliceDataset(Dataset):
         # Per-instance (and per-DataLoader-worker) bounded LRU cache:
         # patient_idx -> (preprocessed_image_vol, mask_vol)
         self._volume_cache: OrderedDict[int, Tuple[np.ndarray, np.ndarray]] = OrderedDict()
+        self.cache_hits = 0
+        self.cache_misses = 0
 
         # Build flat index of (patient_idx, slice_idx) across all axial slices
         self.samples: list[Tuple[int, int]] = []
@@ -75,15 +78,32 @@ class PancreasSliceDataset(Dataset):
             for s_idx in range(int(num_slices)):
                 self.samples.append((p_idx, s_idx))
 
+    def reset_cache_stats(self) -> None:
+        """Reset volume cache hit/miss counters."""
+        self.cache_hits = 0
+        self.cache_misses = 0
+
+    def get_cache_stats(self) -> dict[str, float | int]:
+        """Return volume cache hits, misses, and hit rate."""
+        total = self.cache_hits + self.cache_misses
+        return {
+            "hits": self.cache_hits,
+            "misses": self.cache_misses,
+            "total": total,
+            "hit_rate": (self.cache_hits / total) if total > 0 else 0.0,
+        }
+
     def __len__(self) -> int:
         return len(self.samples)
 
     def _get_volumes(self, patient_idx: int) -> Tuple[np.ndarray, np.ndarray]:
         """Retrieve preprocessed 3D (image, mask) volumes via bounded LRU cache."""
         if patient_idx in self._volume_cache:
+            self.cache_hits += 1
             self._volume_cache.move_to_end(patient_idx)
             return self._volume_cache[patient_idx]
 
+        self.cache_misses += 1
         record = self.patient_records[patient_idx]
         img_path = self.data_root / record["image_relpath"]
         mask_path = self.data_root / record["mask_relpath"]
@@ -140,6 +160,102 @@ class PancreasSliceDataset(Dataset):
         }
 
 
+class PatientGroupedBatchSampler(Sampler[list[int]]):
+    """BatchSampler that shuffles patients and slices within a bounded patient window.
+
+    Instead of uniform slice-level shuffling across all patients (which thrashes a
+    small per-worker LRU volume cache), each epoch:
+      1. Deterministically shuffles the patient order for ``seed + epoch``.
+      2. Groups patients into windows of ``patient_window_size`` (ideally <= ``cache_size``).
+      3. Collects all axial slice indices for each window, shuffles them, and yields
+         batches of ``batch_size`` (preserving partial batches when ``drop_last=False``).
+
+    Every slice in the dataset is visited exactly once per epoch while keeping the
+    working set within the worker's LRU volume cache.
+    """
+
+    def __init__(
+        self,
+        samples: list[Tuple[int, int]],
+        batch_size: int,
+        patient_window_size: int = 4,
+        seed: int = 42,
+        drop_last: bool = False,
+    ) -> None:
+        if batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer.")
+        if patient_window_size <= 0:
+            raise ValueError("patient_window_size must be a positive integer.")
+
+        self.batch_size = int(batch_size)
+        self.patient_window_size = int(patient_window_size)
+        self.seed = int(seed)
+        self.drop_last = bool(drop_last)
+        self.epoch = 0
+
+        # Map patient_idx -> list of flat dataset sample indices
+        self.patient_to_indices: dict[int, list[int]] = {}
+        for flat_idx, (patient_idx, _) in enumerate(samples):
+            self.patient_to_indices.setdefault(patient_idx, []).append(flat_idx)
+        self.patient_ids = sorted(self.patient_to_indices.keys())
+
+    def set_epoch(self, epoch: int) -> None:
+        """Set the epoch number used for deterministic per-epoch shuffling."""
+        self.epoch = int(epoch)
+
+    def _plan_epoch_batches(self, epoch: int) -> list[list[int]]:
+        """Build the exact sequence of batches for ``epoch``."""
+        if not self.patient_ids:
+            return []
+
+        rng = np.random.default_rng(self.seed + int(epoch))
+        shuffled_patients = list(self.patient_ids)
+        rng.shuffle(shuffled_patients)
+
+        batches: list[list[int]] = []
+        for start in range(0, len(shuffled_patients), self.patient_window_size):
+            window_patients = shuffled_patients[start : start + self.patient_window_size]
+            window_indices: list[int] = []
+            for pid in window_patients:
+                window_indices.extend(self.patient_to_indices[pid])
+
+            rng.shuffle(window_indices)
+            for b_start in range(0, len(window_indices), self.batch_size):
+                batch = window_indices[b_start : b_start + self.batch_size]
+                if self.drop_last and len(batch) < self.batch_size:
+                    continue
+                batches.append(batch)
+
+        return batches
+
+    def __len__(self) -> int:
+        if self.drop_last:
+            total = 0
+            # Exact length matches _plan_epoch_batches for current epoch
+            return len(self._plan_epoch_batches(self.epoch))
+        # Even with drop_last=False, window grouping keeps the exact batch count
+        # deterministic for the current epoch's patient order
+        return len(self._plan_epoch_batches(self.epoch))
+
+    def __iter__(self) -> Iterator[list[int]]:
+        batches = self._plan_epoch_batches(self.epoch)
+        self.epoch += 1
+        yield from batches
+
+
+def _worker_init_fn(worker_id: int) -> None:
+    """Seed each DataLoader worker's augmentor RNG independently and reproducibly."""
+    info = get_worker_info()
+    if info is None:
+        return
+    dataset = info.dataset
+    augmentor = getattr(dataset, "augmentor", None)
+    if augmentor is not None:
+        base_seed = getattr(augmentor, "seed", None)
+        seed = (int(base_seed) if base_seed is not None else info.seed) + worker_id + 1
+        augmentor.rng = np.random.default_rng(seed)
+
+
 def _safe_slice_collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
     """Collate 2D slices and raise a clear diagnostic if axial dimensions differ."""
     shapes = {tuple(item["image"].shape[1:]) for item in batch}
@@ -183,16 +299,19 @@ def create_dataloaders(
         target_slice_size=target_size,
     )
 
+    seed = int(train_cfg.get("seed", 42))
     augmentor: Optional[SynchronizedAugmentor] = None
     if aug_cfg.get("enabled", True):
         augmentor = SynchronizedAugmentor(
             horizontal_flip_prob=float(aug_cfg.get("horizontal_flip_prob", 0.5)),
             vertical_flip_prob=float(aug_cfg.get("vertical_flip_prob", 0.0)),
             rotate_90_prob=float(aug_cfg.get("rotate_90_prob", 0.5)),
-            seed=int(train_cfg.get("seed", 42)),
+            seed=seed,
         )
 
     cache_size = int(data_cfg.get("volume_cache_size", 4))
+    patient_window_size = int(data_cfg.get("patient_window_size", cache_size))
+    patient_window_size = max(1, min(patient_window_size, cache_size))
     splits = splits_payload["splits"]
 
     train_ds = PancreasSliceDataset(
@@ -223,14 +342,30 @@ def create_dataloaders(
     use_cuda = device is not None and device.type == "cuda"
     pin_memory = bool(data_cfg.get("pin_memory", True)) and use_cuda
 
+    worker_kwargs: dict[str, Any] = {}
+    if num_workers > 0:
+        worker_kwargs["persistent_workers"] = bool(
+            data_cfg.get("persistent_workers", True)
+        )
+        worker_kwargs["prefetch_factor"] = int(data_cfg.get("prefetch_factor", 2))
+        worker_kwargs["worker_init_fn"] = _worker_init_fn
+
+    train_batch_sampler = PatientGroupedBatchSampler(
+        samples=train_ds.samples,
+        batch_size=batch_size,
+        patient_window_size=patient_window_size,
+        seed=seed,
+        drop_last=False,
+    )
+
     return {
         "train": DataLoader(
             train_ds,
-            batch_size=batch_size,
-            shuffle=True,
+            batch_sampler=train_batch_sampler,
             num_workers=num_workers,
             pin_memory=pin_memory,
             collate_fn=_safe_slice_collate_fn,
+            **worker_kwargs,
         ),
         "val": DataLoader(
             val_ds,
@@ -239,6 +374,7 @@ def create_dataloaders(
             num_workers=num_workers,
             pin_memory=pin_memory,
             collate_fn=_safe_slice_collate_fn,
+            **worker_kwargs,
         ),
         "test": DataLoader(
             test_ds,
@@ -247,5 +383,6 @@ def create_dataloaders(
             num_workers=num_workers,
             pin_memory=pin_memory,
             collate_fn=_safe_slice_collate_fn,
+            **worker_kwargs,
         ),
     }

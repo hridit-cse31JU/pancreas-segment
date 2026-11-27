@@ -105,6 +105,8 @@ class Trainer:
 
     def _train_one_epoch(self, epoch: int) -> float:
         self.model.train()
+        if hasattr(self.train_loader.batch_sampler, "set_epoch"):
+            self.train_loader.batch_sampler.set_epoch(epoch - 1)
         running_loss = 0.0
         num_samples = 0
 

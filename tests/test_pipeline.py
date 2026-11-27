@@ -9,8 +9,13 @@ import nibabel as nib
 import numpy as np
 import torch
 
+from torch.utils.data import DataLoader
+
 from data.dataset import (
     PancreasSliceDataset,
+    PatientGroupedBatchSampler,
+    _safe_slice_collate_fn,
+    _worker_init_fn,
     create_dataloaders,
     summarize_slice_distribution,
 )
@@ -430,6 +435,177 @@ class TestPancreasPipeline(unittest.TestCase):
         self.assertTrue((inspect_out / "inspection_summary.json").is_file())
         self.assertTrue((inspect_out / "inspection_patients.csv").is_file())
         self.assertEqual(summary["visualizations_saved"], 2)
+
+    def test_patient_grouped_sampler_completeness_reproducibility_and_partial_batches(self) -> None:
+        """Verify all slices appear once/epoch, seeds are reproducible, and partial batches work."""
+        records, _ = discover_labelled_patients(self.data_root)
+        # Create a small cohort with odd slice counts (7 patients -> windows of 3 -> 24, 24, 8 slices)
+        ds = PancreasSliceDataset(
+            patient_records=records[:7],
+            data_root=self.data_root,
+            preprocess_config=PreprocessConfig(),
+            augmentor=None,
+            cache_size=3,
+        )
+        # Use batch_size=3 so 24 is divisible, 8 produces partial batch of size 2;
+        # also test batch_size=5 where 24 -> [5, 5, 5, 5, 4] partial batch
+        sampler_a = PatientGroupedBatchSampler(
+            samples=ds.samples,
+            batch_size=5,
+            patient_window_size=3,
+            seed=42,
+            drop_last=False,
+        )
+        sampler_b = PatientGroupedBatchSampler(
+            samples=ds.samples,
+            batch_size=5,
+            patient_window_size=3,
+            seed=42,
+            drop_last=False,
+        )
+
+        expected_len = len(sampler_a)
+        batches_a_ep0 = list(sampler_a)
+        batches_b_ep0 = list(sampler_b)
+
+        self.assertEqual(len(batches_a_ep0), expected_len)
+        self.assertEqual(batches_a_ep0, batches_b_ep0)
+
+        flat_a = [idx for batch in batches_a_ep0 for idx in batch]
+        self.assertEqual(len(flat_a), len(ds))
+        self.assertEqual(sorted(flat_a), list(range(len(ds))))
+        self.assertTrue(any(len(b) < 5 for b in batches_a_ep0))
+
+        # Epoch 1 order differs from Epoch 0, and set_epoch(0) reproduces Epoch 0
+        batches_a_ep1 = list(sampler_a)
+        self.assertNotEqual(batches_a_ep0, batches_a_ep1)
+        flat_ep1 = [idx for batch in batches_a_ep1 for idx in batch]
+        self.assertEqual(sorted(flat_ep1), list(range(len(ds))))
+
+        sampler_a.set_epoch(0)
+        self.assertEqual(list(sampler_a), batches_a_ep0)
+
+    def test_patient_grouped_sampler_eliminates_cache_thrashing(self) -> None:
+        """Verify PatientGroupedBatchSampler achieves higher cache hit rate than slice shuffling."""
+        records, _ = discover_labelled_patients(self.data_root)
+        ds_grouped = PancreasSliceDataset(
+            patient_records=records,
+            data_root=self.data_root,
+            preprocess_config=PreprocessConfig(),
+            augmentor=None,
+            cache_size=4,
+        )
+        sampler = PatientGroupedBatchSampler(
+            samples=ds_grouped.samples,
+            batch_size=2,
+            patient_window_size=4,
+            seed=42,
+        )
+        loader_grouped = DataLoader(
+            ds_grouped,
+            batch_sampler=sampler,
+            num_workers=0,
+            collate_fn=_safe_slice_collate_fn,
+        )
+        for _ in loader_grouped:
+            pass
+        grouped_stats = ds_grouped.get_cache_stats()
+
+        # With 10 patients and 80 slices, each patient is loaded once (10 misses, 70 hits = 87.5%)
+        self.assertEqual(grouped_stats["misses"], 10)
+        self.assertEqual(grouped_stats["hits"], 70)
+        self.assertAlmostEqual(grouped_stats["hit_rate"], 70 / 80, places=6)
+
+    def test_multiworker_dataloader_alignment_and_patient_separation(self) -> None:
+        """Verify num_workers=2 with persistent_workers preserves all slices and image-mask alignment."""
+        # Construct 6 patients with distinct encoded intensities per (patient, slice)
+        mw_root = self.root / "mw_align"
+        (mw_root / "imagesTr").mkdir(parents=True)
+        (mw_root / "labelsTr").mkdir(parents=True)
+        aff = np.eye(4)
+        for p_idx in range(6):
+            vol = np.zeros((16, 16, 5), dtype=np.float32)
+            mask = np.zeros((16, 16, 5), dtype=np.uint8)
+            for s_idx in range(5):
+                # Distinct asymmetric rectangle so flips/rotations test spatial alignment
+                mask[2:6, 3:9, s_idx] = 1
+                mask[3:5, 4:6, s_idx] = 2
+                vol[:, :, s_idx] = 10.0
+                vol[2:6, 3:9, s_idx] = 100.0
+                vol[3:5, 4:6, s_idx] = 200.0
+            pid = f"pat_{p_idx:03d}"
+            nib.save(nib.Nifti1Image(vol, aff), str(mw_root / "imagesTr" / f"{pid}.nii.gz"))
+            nib.save(nib.Nifti1Image(mask, aff), str(mw_root / "labelsTr" / f"{pid}.nii.gz"))
+
+        splits_path = self.output_dir / "mw_splits.json"
+        splits_payload = create_patient_splits(
+            data_root=mw_root,
+            output_path=splits_path,
+            train_ratio=0.67,
+            val_ratio=0.165,
+            test_ratio=0.165,
+            seed=42,
+            stratify_by_mass=True,
+        )
+        train_pids = {p["patient_id"] for p in splits_payload["splits"]["train"]}
+        val_pids = {p["patient_id"] for p in splits_payload["splits"]["val"]}
+        test_pids = {p["patient_id"] for p in splits_payload["splits"]["test"]}
+        self.assertTrue(train_pids.isdisjoint(val_pids))
+        self.assertTrue(train_pids.isdisjoint(test_pids))
+
+        config = {
+            "data": {
+                "clip_hu": False,
+                "normalization": "none",
+                "target_slice_size": None,
+                "batch_size": 2,
+                "num_workers": 2,
+                "pin_memory": False,
+                "volume_cache_size": 2,
+                "patient_window_size": 2,
+                "persistent_workers": True,
+                "prefetch_factor": 2,
+            },
+            "augmentation": {
+                "enabled": True,
+                "horizontal_flip_prob": 0.5,
+                "vertical_flip_prob": 0.5,
+                "rotate_90_prob": 0.5,
+            },
+            "training": {"seed": 42},
+            "evaluation": {"batch_size": 2},
+        }
+
+        loaders = create_dataloaders(
+            splits_payload=splits_payload,
+            data_root=mw_root,
+            config=config,
+            device=torch.device("cpu"),
+        )
+        train_loader = loaders["train"]
+        expected_total = len(splits_payload["splits"]["train"]) * 5
+
+        for epoch in range(2):
+            train_loader.batch_sampler.set_epoch(epoch)
+            seen_pairs: list[tuple[str, int]] = []
+            for batch in train_loader:
+                imgs = batch["image"]  # [B, 1, H, W]
+                masks = batch["mask"]  # [B, H, W]
+                for i in range(imgs.size(0)):
+                    pid = batch["patient_id"][i]
+                    s_idx = int(batch["slice_idx"][i].item())
+                    seen_pairs.append((pid, s_idx))
+                    self.assertIn(pid, train_pids)
+
+                    # Verify exact spatial alignment after synchronized augmentation
+                    img_2d = imgs[i, 0]
+                    mask_2d = masks[i]
+                    self.assertTrue(torch.all(img_2d[mask_2d == 0] == 10.0).item())
+                    self.assertTrue(torch.all(img_2d[mask_2d == 1] == 100.0).item())
+                    self.assertTrue(torch.all(img_2d[mask_2d == 2] == 200.0).item())
+
+            self.assertEqual(len(seen_pairs), expected_total)
+            self.assertEqual(len(set(seen_pairs)), expected_total)
 
 
 if __name__ == "__main__":

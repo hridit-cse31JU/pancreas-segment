@@ -28,6 +28,11 @@ data:
   pin_memory: true
   # Max 3D volumes cached in RAM per worker process
   volume_cache_size: 4
+  # Patients grouped per active sampling window (kept <= volume_cache_size to prevent thrashing)
+  patient_window_size: 4
+  # Keep worker processes alive across epochs to preserve per-worker volume caches
+  persistent_workers: true
+  prefetch_factor: 2
 
 augmentation:
   enabled: true

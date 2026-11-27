@@ -250,6 +250,7 @@ class SynchronizedAugmentor:
         self.horizontal_flip_prob = float(horizontal_flip_prob)
         self.vertical_flip_prob = float(vertical_flip_prob)
         self.rotate_90_prob = float(rotate_90_prob)
+        self.seed = seed
         self.rng = np.random.default_rng(seed)
 
     def __call__(
