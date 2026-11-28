@@ -110,16 +110,29 @@ class CombinedCEDiceLoss(nn.Module):
             ignore_absent_targets=ignore_absent_targets,
         )
 
-    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        """Compute ``ce_weight * CE + dice_weight * ForegroundSoftDice`` in float32."""
+    def compute_components(
+        self, logits: torch.Tensor, targets: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute ``(total_loss, ce_loss, dice_loss)`` in float32."""
         with torch.amp.autocast(logits.device.type, enabled=False):
             logits_fp32 = logits.float()
-            loss = logits_fp32.new_tensor(0.0)
-            if self.ce_weight > 0.0:
-                loss = loss + self.ce_weight * self.ce_loss(logits_fp32, targets)
-            if self.dice_weight > 0.0:
-                loss = loss + self.dice_weight * self.dice_loss(logits_fp32, targets)
-            return loss
+            ce_val = (
+                self.ce_loss(logits_fp32, targets)
+                if self.ce_weight > 0.0
+                else logits_fp32.new_tensor(0.0)
+            )
+            dice_val = (
+                self.dice_loss(logits_fp32, targets)
+                if self.dice_weight > 0.0
+                else logits_fp32.new_tensor(0.0)
+            )
+            total = self.ce_weight * ce_val + self.dice_weight * dice_val
+            return total, ce_val, dice_val
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Compute ``ce_weight * CE + dice_weight * ForegroundSoftDice`` in float32."""
+        total, _, _ = self.compute_components(logits, targets)
+        return total
 
 
 def build_loss_from_config(config: dict) -> CombinedCEDiceLoss:

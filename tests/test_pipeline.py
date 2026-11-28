@@ -648,6 +648,69 @@ class TestPancreasPipeline(unittest.TestCase):
         targets_small = torch.zeros((1, 16, 16), dtype=torch.long)
         self.assertFalse(torch.isfinite(combined(logits_nan, targets_small)).item())
 
+        # Explicitly test all 3 mask compositions (bg-only, pancreas-only, pancreas+tumor)
+        # under both float32 and float16 logits for finite losses and gradients
+        targets_pancreas_only = torch.zeros((2, 64, 64), dtype=torch.long)
+        targets_pancreas_only[:, 16:40, 16:40] = 1
+        for dtype in (torch.float32, torch.float16):
+            for name, tgt in (
+                ("bg_only", torch.zeros((2, 64, 64), dtype=torch.long)),
+                ("pancreas_no_tumor", targets_pancreas_only),
+                ("pancreas_and_tumor", targets_fg[:, :64, :64]),
+            ):
+                lg = torch.randn((2, 3, 64, 64), dtype=dtype, requires_grad=True)
+                total, ce_v, dice_v = combined.compute_components(lg, tgt)
+                self.assertTrue(torch.isfinite(total).item(), msg=f"{dtype} {name} total")
+                self.assertTrue(torch.isfinite(ce_v).item(), msg=f"{dtype} {name} ce")
+                self.assertTrue(torch.isfinite(dice_v).item(), msg=f"{dtype} {name} dice")
+                total.backward()
+                self.assertTrue(torch.isfinite(lg.grad).all().item(), msg=f"{dtype} {name} grad")
+
+    def test_trainer_nonfinite_diagnostics_report(self) -> None:
+        """Verify Trainer raises detailed diagnostics when logits/loss are non-finite."""
+        splits_path = self.output_dir / "diag_splits.json"
+        splits_payload = create_patient_splits(
+            data_root=self.data_root, output_path=splits_path, seed=42
+        )
+        config = {
+            "model": {"in_channels": 1, "num_classes": 3, "base_channels": 8},
+            "data": {"batch_size": 2, "num_workers": 0, "pin_memory": False},
+            "augmentation": {"enabled": False},
+            "training": {"seed": 42, "epochs": 1, "use_amp": False},
+            "evaluation": {"batch_size": 2},
+        }
+        loaders = create_dataloaders(
+            splits_payload=splits_payload,
+            data_root=self.data_root,
+            config=config,
+            device=torch.device("cpu"),
+        )
+        model = UNet(1, 3, 8)
+        # Corrupt one parameter to force non-finite logits during training
+        with torch.no_grad():
+            model.out_conv.weight.fill_(float("nan"))
+
+        trainer = Trainer(
+            model=model,
+            criterion=CombinedCEDiceLoss(),
+            optimizer=torch.optim.Adam(model.parameters(), lr=1e-4),
+            train_loader=loaders["train"],
+            val_loader=loaders["val"],
+            val_patient_records=splits_payload["splits"]["val"],
+            config=config,
+            output_dir=self.output_dir / "diag_run",
+            device=torch.device("cpu"),
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            trainer.fit()
+        msg = str(ctx.exception)
+        self.assertIn("images_finite=", msg)
+        self.assertIn("mask_label_counts=", msg)
+        self.assertIn("logits_finite=", msg)
+        self.assertIn("loss_finite=", msg)
+        self.assertIn("nonfinite_params=", msg)
+        self.assertIn("amp_scale=", msg)
+
     def test_trainer_learns_finite_losses_and_nonzero_dice(self) -> None:
         """Verify multi-epoch training produces finite losses and nonzero foreground Dice."""
         set_seed(42)
@@ -657,7 +720,7 @@ class TestPancreasPipeline(unittest.TestCase):
         )
 
         config = {
-            "model": {"in_channels": 1, "num_classes": 3, "base_channels": 16},
+            "model": {"in_channels": 1, "num_classes": 3, "base_channels": 8},
             "data": {
                 "clip_hu": True,
                 "hu_min": -200.0,
@@ -680,11 +743,12 @@ class TestPancreasPipeline(unittest.TestCase):
             },
             "training": {
                 "seed": 42,
-                "epochs": 15,
-                "learning_rate": 3e-4,
+                "epochs": 40,
+                "learning_rate": 1e-4,
+                "weight_decay": 1e-4,
                 "max_grad_norm": 1.0,
                 "use_amp": False,
-                "early_stopping_patience": 15,
+                "early_stopping_patience": 40,
                 "min_delta": 1e-4,
             },
             "evaluation": {"batch_size": 4},
@@ -697,9 +761,9 @@ class TestPancreasPipeline(unittest.TestCase):
             config=config,
             device=device,
         )
-        model = UNet(in_channels=1, num_classes=3, base_channels=16)
+        model = UNet(in_channels=1, num_classes=3, base_channels=8)
         criterion = CombinedCEDiceLoss()
-        optimizer = torch.optim.Adam(model.parameters(), lr=3e-4)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-4, weight_decay=1e-4)
 
         learn_out = self.output_dir / "learn_run"
         trainer = Trainer(
@@ -715,7 +779,7 @@ class TestPancreasPipeline(unittest.TestCase):
         )
         res = trainer.fit()
         history = res["history"]
-        self.assertEqual(len(history), 15)
+        self.assertEqual(len(history), 40)
         self.assertTrue(all(np.isfinite(row["train_loss"]) for row in history))
         self.assertTrue(all(np.isfinite(row["val_loss"]) for row in history))
         self.assertLess(history[-1]["train_loss"], history[0]["train_loss"])

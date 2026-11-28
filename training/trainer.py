@@ -91,6 +91,86 @@ class Trainer:
         self.metrics_csv_path = self.output_dir / "training_metrics.csv"
         self.log_path = self.output_dir / "training.log"
 
+    def _collect_nonfinite_diagnostics(
+        self,
+        stage: str,
+        epoch: int,
+        batch_idx: int,
+        images: torch.Tensor,
+        masks: torch.Tensor,
+        logits: torch.Tensor,
+        loss: torch.Tensor,
+        patient_ids: Any,
+        slice_indices: Any,
+    ) -> str:
+        """Collect compact scalar diagnostics when logits or loss become non-finite."""
+        with torch.no_grad():
+            img_finite = bool(torch.isfinite(images).all().item())
+            img_fin = images[torch.isfinite(images)]
+            if img_fin.numel() > 0:
+                img_stats = (
+                    f"min={img_fin.min().item():.4f}, max={img_fin.max().item():.4f}, "
+                    f"mean={img_fin.mean().item():.4f}, std={img_fin.std().item():.4f}"
+                )
+            else:
+                img_stats = "no finite elements"
+
+            logits_finite = bool(torch.isfinite(logits).all().item())
+            logits_fin = logits[torch.isfinite(logits)]
+            if logits_fin.numel() > 0:
+                logits_stats = (
+                    f"min={logits_fin.min().item():.4f}, max={logits_fin.max().item():.4f}, "
+                    f"nonfinite_count={int((~torch.isfinite(logits)).sum().item())}/{logits.numel()}"
+                )
+            else:
+                logits_stats = f"all non-finite ({logits.numel()} elements)"
+
+            loss_finite = bool(torch.isfinite(loss).item())
+            if hasattr(self.criterion, "compute_components"):
+                _, ce_val, dice_val = self.criterion.compute_components(logits, masks)
+                ce_str = f"{ce_val.item():.6f}"
+                dice_str = f"{dice_val.item():.6f}"
+            else:
+                ce_str = "n/a"
+                dice_str = "n/a"
+
+            unique_labels, counts = torch.unique(masks, return_counts=True)
+            label_counts = {
+                int(lbl.item()): int(cnt.item())
+                for lbl, cnt in zip(unique_labels, counts)
+            }
+
+            nonfinite_params = [
+                name
+                for name, p in self.model.named_parameters()
+                if not torch.isfinite(p).all().item()
+            ]
+            nonfinite_opt_tensors = 0
+            for state in self.optimizer.state.values():
+                for val in state.values():
+                    if isinstance(val, torch.Tensor) and not torch.isfinite(val).all().item():
+                        nonfinite_opt_tensors += 1
+
+            amp_scale = self.scaler.get_scale() if self.use_amp else None
+            lr = float(self.optimizer.param_groups[0]["lr"])
+            slices_list = (
+                slice_indices.tolist()
+                if isinstance(slice_indices, torch.Tensor)
+                else list(slice_indices) if slice_indices is not None else []
+            )
+
+        return (
+            f"Non-finite {stage} logits/loss at epoch {epoch}, batch {batch_idx}:\n"
+            f"  patients={list(patient_ids)}, slice_indices={slices_list}\n"
+            f"  images_finite={img_finite} ({img_stats})\n"
+            f"  mask_label_counts={label_counts}\n"
+            f"  logits_finite={logits_finite} (dtype={logits.dtype}, {logits_stats})\n"
+            f"  loss_finite={loss_finite} (total={loss.item()}, ce={ce_str}, dice={dice_str})\n"
+            f"  nonfinite_params={nonfinite_params[:10]} (total={len(nonfinite_params)}), "
+            f"nonfinite_optimizer_tensors={nonfinite_opt_tensors}\n"
+            f"  lr={lr:.2e}, use_amp={self.use_amp}, amp_scale={amp_scale}"
+        )
+
     def _log(self, message: str) -> None:
         """Print message to stdout and append to ``training.log``."""
         print(message)
@@ -130,7 +210,7 @@ class Trainer:
             desc=f"Epoch {epoch}/{self.epochs} [Train]",
             leave=False,
         )
-        for batch in progress:
+        for batch_idx, batch in enumerate(progress):
             images = batch["image"].to(self.device, non_blocking=True)
             masks = batch["mask"].to(self.device, non_blocking=True)
             batch_size = images.size(0)
@@ -141,10 +221,19 @@ class Trainer:
                 loss = self.criterion(logits, masks)
 
             if not torch.isfinite(logits).all() or not torch.isfinite(loss):
-                raise RuntimeError(
-                    f"Non-finite training logits/loss detected at epoch {epoch} "
-                    f"(loss={loss.item()}, patients={batch['patient_id']})."
+                diag = self._collect_nonfinite_diagnostics(
+                    stage="training",
+                    epoch=epoch,
+                    batch_idx=batch_idx,
+                    images=images,
+                    masks=masks,
+                    logits=logits,
+                    loss=loss,
+                    patient_ids=batch["patient_id"],
+                    slice_indices=batch.get("slice_idx"),
                 )
+                self._log(diag)
+                raise RuntimeError(diag)
 
             if self.use_amp:
                 self.scaler.scale(loss).backward()
@@ -183,7 +272,7 @@ class Trainer:
             desc=f"Epoch {epoch}/{self.epochs} [Val]",
             leave=False,
         )
-        for batch in progress:
+        for batch_idx, batch in enumerate(progress):
             images = batch["image"].to(self.device, non_blocking=True)
             masks = batch["mask"].to(self.device, non_blocking=True)
             patient_ids = batch["patient_id"]
@@ -194,10 +283,19 @@ class Trainer:
                 loss = self.criterion(logits, masks)
 
             if not torch.isfinite(logits).all() or not torch.isfinite(loss):
-                raise RuntimeError(
-                    f"Non-finite validation logits/loss detected at epoch {epoch} "
-                    f"(loss={loss.item()}, patients={patient_ids})."
+                diag = self._collect_nonfinite_diagnostics(
+                    stage="validation",
+                    epoch=epoch,
+                    batch_idx=batch_idx,
+                    images=images,
+                    masks=masks,
+                    logits=logits,
+                    loss=loss,
+                    patient_ids=patient_ids,
+                    slice_indices=batch.get("slice_idx"),
                 )
+                self._log(diag)
+                raise RuntimeError(diag)
 
             running_loss += float(loss.item()) * batch_size
             num_samples += batch_size

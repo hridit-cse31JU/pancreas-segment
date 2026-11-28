@@ -57,11 +57,13 @@ loss:
 training:
   seed: 42
   epochs: 100
-  # 3e-4 avoids early activation spikes in unnormalized 19-layer ReLU U-Net under AMP
-  learning_rate: 0.0003
-  weight_decay: 0.0
+  # 1e-4 + weight_decay 1e-4 prevents unbounded logit/activation drift in unnormalized 19-layer ReLU U-Net
+  learning_rate: 0.0001
+  weight_decay: 0.0001
   max_grad_norm: 1.0
-  use_amp: true
+  # Disabled by default: Tesla T4 uses float16 (max 65,504), which overflows in unnormalized deep ReLU U-Nets;
+  # FP32 fits comfortably in T4 16GB VRAM at batch_size=2 and eliminates float16 overflow.
+  use_amp: false
   early_stopping_patience: 15
   min_delta: 1.0e-4
   scheduler:
