@@ -75,3 +75,13 @@ evaluation:
   save_nifti_predictions: true
   save_visualizations: true
   max_visualizations: 10
+
+backup:
+  # Optional rclone Google Drive backup (configure via RCLONE_DRIVE_FOLDER / RCLONE_CONFIG env vars)
+  enabled: false
+  remote: "gdrive"
+  drive_folder: ""
+  required: false
+  max_retries: 3
+  retry_delay_seconds: 5.0
+  timeout_seconds: 300.0

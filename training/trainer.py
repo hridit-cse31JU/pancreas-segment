@@ -1,6 +1,7 @@
 """Training loop with patient-level validation, AMP, LR scheduling, early stopping, and resume."""
 
 import csv
+from datetime import datetime, timezone
 from pathlib import Path
 import random
 from typing import Any, Optional
@@ -12,6 +13,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from training.checkpoint import load_checkpoint, save_checkpoint
+from training.drive_backup import DriveBackupManager
 
 
 def set_seed(seed: int) -> None:
@@ -43,6 +45,8 @@ class Trainer:
         output_dir: str | Path,
         device: torch.device,
         scheduler: Optional[Any] = None,
+        backup_manager: Optional[DriveBackupManager] = None,
+        splits_path: Optional[str | Path] = None,
     ) -> None:
         self.model = model.to(device)
         self.criterion = criterion
@@ -55,6 +59,8 @@ class Trainer:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.device = device
         self.scheduler = scheduler
+        self.backup_manager = backup_manager
+        self.splits_path = Path(splits_path) if splits_path else (self.output_dir / "splits.json")
 
         train_cfg = config.get("training", {})
         self.seed = int(train_cfg.get("seed", 42))
@@ -83,6 +89,14 @@ class Trainer:
         self.best_metric = -1.0
         self.epochs_without_improvement = 0
         self.metrics_csv_path = self.output_dir / "training_metrics.csv"
+        self.log_path = self.output_dir / "training.log"
+
+    def _log(self, message: str) -> None:
+        """Print message to stdout and append to ``training.log``."""
+        print(message)
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(f"[{timestamp}] {message}\n")
 
     def resume(self, checkpoint_path: str | Path) -> None:
         """Restore training state from a saved checkpoint."""
@@ -99,7 +113,7 @@ class Trainer:
         self.epochs_without_improvement = int(
             ckpt.get("epochs_without_improvement", 0)
         )
-        print(
+        self._log(
             f"Resumed from {checkpoint_path} at epoch {ckpt['epoch']} "
             f"(best val mass Dice={self.best_metric:.4f})."
         )
@@ -326,7 +340,7 @@ class Trainer:
             self._append_metrics_csv(row)
             history.append(row)
 
-            print(
+            self._log(
                 f"Epoch {epoch:03d}/{self.epochs:03d} | "
                 f"LR: {current_lr:.2e} | "
                 f"Train Loss: {train_loss:.4f} | "
@@ -337,8 +351,17 @@ class Trainer:
                 + (" *" if improved else "")
             )
 
+            # Back up local artifacts after checkpoints, CSV, and training.log are written
+            if self.backup_manager is not None:
+                self.backup_manager.backup_epoch_artifacts(
+                    output_dir=self.output_dir,
+                    improved=improved,
+                    splits_path=self.splits_path,
+                    log_path=self.log_path,
+                )
+
             if self.epochs_without_improvement >= self.patience:
-                print(
+                self._log(
                     f"Early stopping triggered after {self.patience} epochs "
                     f"without improvement."
                 )

@@ -150,39 +150,102 @@ python scripts/evaluate.py --config configs/default.yaml --data-root /path/to/Ta
 ## 6. Running on Kaggle (NVIDIA GPU)
 
 1. Attach the MSD Task07 Pancreas Kaggle dataset to your notebook (mounted read-only under `/kaggle/input/...`).
-2. Save all outputs, `splits.json`, logs, and checkpoints under `/kaggle/working/` (input directories are read-only, and `/kaggle/working/` persists for notebook output download or Save Version).
-3. **Never put GitHub tokens, API keys, or credentials inside notebooks or source files.**
+2. Save all outputs, `splits.json`, logs, and checkpoints under `/kaggle/working/results/baseline_unet` (input directories are read-only, and `/kaggle/working/` persists for notebook output download or Save Version).
+3. **Never put GitHub tokens, API keys, `rclone.conf`, or credentials inside notebooks or source files.**
 
-Example Kaggle notebook cells:
+### A. Clone Repository & Install Dependencies
 
 ```python
+!apt-get -qq update && apt-get -qq install -y rclone
 !git clone YOUR_GITHUB_REPOSITORY_URL
 %cd pancreas-segment
-!pip install -r requirements.txt
+!pip install -q -r requirements.txt
+```
+
+### B. Optional Google Drive Backup Setup (via `rclone`)
+
+Generate `rclone.conf` once locally (`rclone config` with remote named `gdrive`) and attach it to Kaggle either as a **private Kaggle Dataset** (e.g., `/kaggle/input/rclone-config/rclone.conf`) or via a **Kaggle Secret** written to `/tmp/rclone.conf`:
+
+```python
+import os
+
+# Option 1: Private Kaggle Dataset containing rclone.conf
+os.environ["RCLONE_CONFIG"] = "/kaggle/input/rclone-config/rclone.conf"
+
+# Option 2: Base64-encoded rclone.conf stored in Kaggle Secrets (RCLONE_CONF_B64)
+# import base64
+# from kaggle_secrets import UserSecretsClient
+# conf_bytes = base64.b64decode(UserSecretsClient().get_secret("RCLONE_CONF_B64"))
+# with open("/tmp/rclone.conf", "wb") as f:
+#     f.write(conf_bytes)
+# os.chmod("/tmp/rclone.conf", 0o600)
+# os.environ["RCLONE_CONFIG"] = "/tmp/rclone.conf"
+
+os.environ["RCLONE_BACKUP_ENABLED"] = "true"
+os.environ["RCLONE_REMOTE"] = "gdrive"
+os.environ["RCLONE_DRIVE_FOLDER"] = "pancreas-segment/baseline_unet"
+os.environ["RCLONE_BACKUP_REQUIRED"] = "true"
+```
+
+### C. Verify Real `rclone` Upload Before Training
+
+Run this quick check to confirm Google Drive authentication and write permissions before starting GPU training:
+
+```python
+!echo "rclone backup verification" > /tmp/rclone_verify.txt
+!rclone --config "$RCLONE_CONFIG" copyto /tmp/rclone_verify.txt "$RCLONE_REMOTE:$RCLONE_DRIVE_FOLDER/rclone_verify.txt"
+!rclone --config "$RCLONE_CONFIG" lsf "$RCLONE_REMOTE:$RCLONE_DRIVE_FOLDER"
+```
+
+### D. Inspect, Split, Train, Resume, and Evaluate
+
+```python
+!python scripts/inspect_dataset.py \
+  --data-root /kaggle/input/YOUR_DATASET_PATH \
+  --output-dir /kaggle/working/results/baseline_unet/inspection
 ```
 
 ```python
-!python scripts/inspect_dataset.py --data-root /kaggle/input/YOUR_DATASET_PATH --output-dir /kaggle/working/inspection
+!python scripts/create_splits.py \
+  --config configs/default.yaml \
+  --data-root /kaggle/input/YOUR_DATASET_PATH \
+  --output-dir /kaggle/working/results/baseline_unet \
+  --splits-path /kaggle/working/results/baseline_unet/splits.json
 ```
 
+Start training (automatically backs up `last_checkpoint.pth`, `best_model.pth` when improved, `training_metrics.csv`, `splits.json`, and `training.log` after every completed epoch):
+
 ```python
-!python scripts/create_splits.py --config configs/default.yaml --data-root /kaggle/input/YOUR_DATASET_PATH --output-dir /kaggle/working/results
+!python scripts/train.py \
+  --config configs/default.yaml \
+  --data-root /kaggle/input/YOUR_DATASET_PATH \
+  --output-dir /kaggle/working/results/baseline_unet \
+  --splits-path /kaggle/working/results/baseline_unet/splits.json \
+  --backup-required
 ```
 
-```python
-!python scripts/train.py --config configs/default.yaml --data-root /kaggle/input/YOUR_DATASET_PATH --output-dir /kaggle/working/results
-```
-
-To resume an interrupted Kaggle session (assuming `last_checkpoint.pth` and `splits.json` are restored to `/kaggle/working/results` or attached from a previous Kaggle notebook output):
+To resume on a fresh Kaggle session after a disconnect (restores `last_checkpoint.pth`, `splits.json`, `training_metrics.csv`, and `training.log` from Google Drive before resuming from `epoch + 1`):
 
 ```python
-!python scripts/train.py --config configs/default.yaml --data-root /kaggle/input/YOUR_DATASET_PATH --output-dir /kaggle/working/results --resume /kaggle/working/results/last_checkpoint.pth
+!python scripts/train.py \
+  --config configs/default.yaml \
+  --data-root /kaggle/input/YOUR_DATASET_PATH \
+  --output-dir /kaggle/working/results/baseline_unet \
+  --splits-path /kaggle/working/results/baseline_unet/splits.json \
+  --restore-from-drive \
+  --backup-required
 ```
 
 Evaluate the best checkpoint on the held-out internal test split:
 
 ```python
-!python scripts/evaluate.py --config configs/default.yaml --data-root /kaggle/input/YOUR_DATASET_PATH --checkpoint /kaggle/working/results/best_model.pth --output-dir /kaggle/working/results --split test
+!python scripts/evaluate.py \
+  --config configs/default.yaml \
+  --data-root /kaggle/input/YOUR_DATASET_PATH \
+  --checkpoint /kaggle/working/results/baseline_unet/best_model.pth \
+  --output-dir /kaggle/working/results/baseline_unet \
+  --splits-path /kaggle/working/results/baseline_unet/splits.json \
+  --split test
 ```
 
 ---

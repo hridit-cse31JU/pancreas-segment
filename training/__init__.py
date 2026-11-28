@@ -1,6 +1,11 @@
 """Training utilities: loss functions, metrics, checkpointing, and trainer."""
 
 from training.checkpoint import load_checkpoint, save_checkpoint
+from training.drive_backup import (
+    DriveBackupConfig,
+    DriveBackupError,
+    DriveBackupManager,
+)
 from training.losses import (
     CombinedCEDiceLoss,
     ForegroundSoftDiceLoss,
@@ -26,6 +31,9 @@ __all__ = [
     "aggregate_cohort_metrics",
     "save_checkpoint",
     "load_checkpoint",
+    "DriveBackupConfig",
+    "DriveBackupError",
+    "DriveBackupManager",
     "Trainer",
     "select_device",
     "set_seed",

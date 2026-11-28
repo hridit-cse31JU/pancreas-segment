@@ -14,6 +14,7 @@ from data.dataset import create_dataloaders, summarize_slice_distribution
 from data.preprocessing import load_config, resolve_data_root
 from data.splitting import create_patient_splits, load_splits
 from models import UNet
+from training.drive_backup import DriveBackupManager
 from training.losses import build_loss_from_config
 from training.trainer import Trainer, select_device, set_seed
 
@@ -79,6 +80,16 @@ def main() -> None:
         help="Path to checkpoint (.pth) to resume training from.",
     )
     parser.add_argument(
+        "--restore-from-drive",
+        action="store_true",
+        help="Restore last_checkpoint.pth (and splits/metrics/log if missing) from Google Drive before training.",
+    )
+    parser.add_argument(
+        "--backup-required",
+        action="store_true",
+        help="Fail loudly if Google Drive backup/restore fails after retries.",
+    )
+    parser.add_argument(
         "--epochs",
         type=int,
         default=None,
@@ -111,11 +122,38 @@ def main() -> None:
     device = select_device()
     print(f"Using device: {device} | Data root: {data_root} | Output dir: {output_dir}")
 
+    log_file = output_dir / "training.log"
+
+    def _script_log(msg: str) -> None:
+        print(msg)
+        with log_file.open("a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+
+    backup_manager = DriveBackupManager.from_env_and_config(
+        config,
+        required_override=True if args.backup_required else None,
+        logger=_script_log,
+    )
+
     splits_path = (
         Path(args.splits_path)
         if args.splits_path
         else output_dir / config.get("paths", {}).get("splits_file", "splits.json")
     )
+
+    restored_ckpt: Path | None = None
+    if args.restore_from_drive:
+        if not backup_manager.config.enabled:
+            raise RuntimeError(
+                "--restore-from-drive was requested, but Google Drive backup is not "
+                "configured (set RCLONE_DRIVE_FOLDER and RCLONE_CONFIG)."
+            )
+        restored_ckpt = backup_manager.restore_for_resume(
+            output_dir=output_dir,
+            checkpoint_name="last_checkpoint.pth",
+            splits_filename=splits_path.name,
+        )
+
     if splits_path.is_file():
         splits_payload = load_splits(splits_path)
     else:
@@ -167,10 +205,17 @@ def main() -> None:
         output_dir=output_dir,
         device=device,
         scheduler=scheduler,
+        backup_manager=backup_manager,
+        splits_path=splits_path,
     )
 
     if args.resume:
-        trainer.resume(args.resume)
+        resume_path = Path(args.resume)
+        if not resume_path.is_file() and args.restore_from_drive:
+            backup_manager.download_file(resume_path.name, resume_path)
+        trainer.resume(resume_path)
+    elif args.restore_from_drive and restored_ckpt is not None and restored_ckpt.is_file():
+        trainer.resume(restored_ckpt)
 
     results = trainer.fit()
     print(

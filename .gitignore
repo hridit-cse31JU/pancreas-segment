@@ -59,6 +59,12 @@ env/
 .coverage
 htmlcov/
 
+# Credentials, secrets, and rclone configs (never commit!)
+rclone.conf
+*.conf
+.env
+.env.*
+
 # OS & editor files
 .DS_Store
 Thumbs.db
