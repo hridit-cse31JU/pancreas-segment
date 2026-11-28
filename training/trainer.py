@@ -61,6 +61,7 @@ class Trainer:
         self.epochs = int(train_cfg.get("epochs", 100))
         self.patience = int(train_cfg.get("early_stopping_patience", 15))
         self.min_delta = float(train_cfg.get("min_delta", 1e-4))
+        self.max_grad_norm = float(train_cfg.get("max_grad_norm", 1.0))
         self.use_amp = bool(train_cfg.get("use_amp", True)) and device.type == "cuda"
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
 
@@ -125,12 +126,27 @@ class Trainer:
                 logits = self.model(images)
                 loss = self.criterion(logits, masks)
 
+            if not torch.isfinite(logits).all() or not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"Non-finite training logits/loss detected at epoch {epoch} "
+                    f"(loss={loss.item()}, patients={batch['patient_id']})."
+                )
+
             if self.use_amp:
                 self.scaler.scale(loss).backward()
+                if self.max_grad_norm > 0.0:
+                    self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(), self.max_grad_norm
+                    )
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
             else:
                 loss.backward()
+                if self.max_grad_norm > 0.0:
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(), self.max_grad_norm
+                    )
                 self.optimizer.step()
 
             running_loss += float(loss.item()) * batch_size
@@ -162,6 +178,12 @@ class Trainer:
             with torch.amp.autocast("cuda", enabled=self.use_amp):
                 logits = self.model(images)
                 loss = self.criterion(logits, masks)
+
+            if not torch.isfinite(logits).all() or not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"Non-finite validation logits/loss detected at epoch {epoch} "
+                    f"(loss={loss.item()}, patients={patient_ids})."
+                )
 
             running_loss += float(loss.item()) * batch_size
             num_samples += batch_size

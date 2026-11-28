@@ -19,13 +19,14 @@ class MulticlassCrossEntropyLoss(nn.Module):
         self.ce = nn.CrossEntropyLoss(weight=weight)
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        """Compute Cross-Entropy loss.
+        """Compute Cross-Entropy loss in float32 for AMP numerical stability.
 
         Args:
             logits: Raw logits of shape ``(B, C, H, W)``.
             targets: Integer class labels of shape ``(B, H, W)`` with ``torch.long``.
         """
-        return self.ce(logits, targets.long())
+        with torch.amp.autocast(logits.device.type, enabled=False):
+            return self.ce(logits.float(), targets.long())
 
 
 class ForegroundSoftDiceLoss(nn.Module):
@@ -49,38 +50,42 @@ class ForegroundSoftDiceLoss(nn.Module):
         self.ignore_absent_targets = bool(ignore_absent_targets)
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        """Compute mean foreground Soft Dice loss (1 - Dice).
+        """Compute mean foreground Soft Dice loss (1 - Dice) in float32.
 
-        Safely handles batches where one or more foreground classes have zero
-        target pixels so the returned loss is always finite.
+        Forces float32 evaluation with autocast disabled so pixel sums across
+        full 512x512 batches cannot overflow float16 (65,504), and avoids
+        ``logits.sum() * 0.0`` which turns float16 overflow into ``inf * 0 = NaN``
+        on background-only batches.
         """
-        probs = F.softmax(logits, dim=1)
-        targets_long = targets.long()
+        with torch.amp.autocast(logits.device.type, enabled=False):
+            logits_fp32 = logits.float()
+            probs = F.softmax(logits_fp32, dim=1)
+            targets_long = targets.long()
 
-        dice_losses = []
-        for cls_idx in self.foreground_classes:
-            if cls_idx >= probs.shape[1]:
-                raise ValueError(
-                    f"Foreground class index {cls_idx} exceeds logits channels ({probs.shape[1]})."
-                )
-            pred_c = probs[:, cls_idx, :, :]
-            target_c = (targets_long == cls_idx).to(dtype=probs.dtype)
+            dice_losses = []
+            for cls_idx in self.foreground_classes:
+                if cls_idx >= probs.shape[1]:
+                    raise ValueError(
+                        f"Foreground class index {cls_idx} exceeds logits channels ({probs.shape[1]})."
+                    )
+                pred_c = probs[:, cls_idx, :, :]
+                target_c = (targets_long == cls_idx).to(dtype=probs.dtype)
 
-            target_sum = target_c.sum()
-            if self.ignore_absent_targets and target_sum.item() == 0.0:
-                continue
+                target_sum = target_c.sum()
+                if self.ignore_absent_targets and target_sum.item() == 0.0:
+                    continue
 
-            intersection = (pred_c * target_c).sum()
-            pred_sum = pred_c.sum()
-            denom = pred_sum + target_sum + self.smooth
-            dice_c = (2.0 * intersection + self.smooth) / denom.clamp_min(1e-8)
-            dice_losses.append(1.0 - dice_c)
+                intersection = (pred_c * target_c).sum()
+                pred_sum = pred_c.sum()
+                denom = pred_sum + target_sum + self.smooth
+                dice_c = (2.0 * intersection + self.smooth) / denom.clamp_min(1e-8)
+                dice_losses.append(1.0 - dice_c)
 
-        if not dice_losses:
-            # Differentiable zero tensor when batch contains only background
-            return logits.sum() * 0.0
+            if not dice_losses:
+                # Differentiable zero tensor without large-tensor sum overflow
+                return logits_fp32.mean() * 0.0
 
-        return torch.stack(dice_losses).mean()
+            return torch.stack(dice_losses).mean()
 
 
 class CombinedCEDiceLoss(nn.Module):
@@ -106,13 +111,15 @@ class CombinedCEDiceLoss(nn.Module):
         )
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        """Compute ``ce_weight * CE + dice_weight * ForegroundSoftDice``."""
-        loss = logits.new_tensor(0.0)
-        if self.ce_weight > 0.0:
-            loss = loss + self.ce_weight * self.ce_loss(logits, targets)
-        if self.dice_weight > 0.0:
-            loss = loss + self.dice_weight * self.dice_loss(logits, targets)
-        return loss
+        """Compute ``ce_weight * CE + dice_weight * ForegroundSoftDice`` in float32."""
+        with torch.amp.autocast(logits.device.type, enabled=False):
+            logits_fp32 = logits.float()
+            loss = logits_fp32.new_tensor(0.0)
+            if self.ce_weight > 0.0:
+                loss = loss + self.ce_weight * self.ce_loss(logits_fp32, targets)
+            if self.dice_weight > 0.0:
+                loss = loss + self.dice_weight * self.dice_loss(logits_fp32, targets)
+            return loss
 
 
 def build_loss_from_config(config: dict) -> CombinedCEDiceLoss:

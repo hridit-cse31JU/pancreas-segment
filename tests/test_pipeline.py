@@ -607,6 +607,121 @@ class TestPancreasPipeline(unittest.TestCase):
             self.assertEqual(len(seen_pairs), expected_total)
             self.assertEqual(len(set(seen_pairs)), expected_total)
 
+    def test_losses_fp16_logits_and_background_only_batches_remain_finite(self) -> None:
+        """Verify CE, Dice, and Combined losses stay finite on 512x512 float16 logits."""
+        ce = MulticlassCrossEntropyLoss()
+        dice = ForegroundSoftDiceLoss(foreground_classes=(1, 2), ignore_absent_targets=True)
+        combined = CombinedCEDiceLoss(ce_weight=1.0, dice_weight=1.0)
+
+        # Background-only 512x512 float16 logits whose naive sum() overflows fp16 (inf * 0 = NaN)
+        logits_bg = torch.full(
+            (2, 3, 512, 512), 0.25, dtype=torch.float16, requires_grad=True
+        )
+        targets_bg = torch.zeros((2, 512, 512), dtype=torch.long)
+
+        for loss_fn in (ce, dice, combined):
+            if logits_bg.grad is not None:
+                logits_bg.grad.zero_()
+            loss = loss_fn(logits_bg, targets_bg)
+            self.assertEqual(loss.dtype, torch.float32)
+            self.assertTrue(torch.isfinite(loss).item())
+            loss.backward()
+            self.assertIsNotNone(logits_bg.grad)
+            self.assertTrue(torch.isfinite(logits_bg.grad).all().item())
+
+        # Foreground 512x512 float16 logits (both pancreas and mass present)
+        logits_fg = torch.full(
+            (2, 3, 512, 512), 0.5, dtype=torch.float16, requires_grad=True
+        )
+        targets_fg = torch.zeros((2, 512, 512), dtype=torch.long)
+        targets_fg[:, 100:180, 100:180] = 1
+        targets_fg[:, 120:150, 120:150] = 2
+
+        loss_fg = combined(logits_fg, targets_fg)
+        self.assertEqual(loss_fg.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(loss_fg).item())
+        loss_fg.backward()
+        self.assertTrue(torch.isfinite(logits_fg.grad).all().item())
+
+        # Ensure genuine NaN/Inf in logits is NOT masked silently
+        logits_nan = torch.full((1, 3, 16, 16), float("nan"), dtype=torch.float32)
+        targets_small = torch.zeros((1, 16, 16), dtype=torch.long)
+        self.assertFalse(torch.isfinite(combined(logits_nan, targets_small)).item())
+
+    def test_trainer_learns_finite_losses_and_nonzero_dice(self) -> None:
+        """Verify multi-epoch training produces finite losses and nonzero foreground Dice."""
+        set_seed(42)
+        splits_path = self.output_dir / "learn_splits.json"
+        splits_payload = create_patient_splits(
+            data_root=self.data_root, output_path=splits_path, seed=42
+        )
+
+        config = {
+            "model": {"in_channels": 1, "num_classes": 3, "base_channels": 16},
+            "data": {
+                "clip_hu": True,
+                "hu_min": -200.0,
+                "hu_max": 300.0,
+                "normalization": "zscore",
+                "target_slice_size": None,
+                "batch_size": 4,
+                "num_workers": 0,
+                "pin_memory": False,
+                "volume_cache_size": 4,
+                "patient_window_size": 4,
+            },
+            "augmentation": {"enabled": False},
+            "loss": {
+                "ce_weight": 1.0,
+                "dice_weight": 1.0,
+                "foreground_classes": [1, 2],
+                "dice_smooth": 1e-5,
+                "ignore_absent_targets": True,
+            },
+            "training": {
+                "seed": 42,
+                "epochs": 15,
+                "learning_rate": 3e-4,
+                "max_grad_norm": 1.0,
+                "use_amp": False,
+                "early_stopping_patience": 15,
+                "min_delta": 1e-4,
+            },
+            "evaluation": {"batch_size": 4},
+        }
+
+        device = torch.device("cpu")
+        loaders = create_dataloaders(
+            splits_payload=splits_payload,
+            data_root=self.data_root,
+            config=config,
+            device=device,
+        )
+        model = UNet(in_channels=1, num_classes=3, base_channels=16)
+        criterion = CombinedCEDiceLoss()
+        optimizer = torch.optim.Adam(model.parameters(), lr=3e-4)
+
+        learn_out = self.output_dir / "learn_run"
+        trainer = Trainer(
+            model=model,
+            criterion=criterion,
+            optimizer=optimizer,
+            train_loader=loaders["train"],
+            val_loader=loaders["val"],
+            val_patient_records=splits_payload["splits"]["val"],
+            config=config,
+            output_dir=learn_out,
+            device=device,
+        )
+        res = trainer.fit()
+        history = res["history"]
+        self.assertEqual(len(history), 15)
+        self.assertTrue(all(np.isfinite(row["train_loss"]) for row in history))
+        self.assertTrue(all(np.isfinite(row["val_loss"]) for row in history))
+        self.assertLess(history[-1]["train_loss"], history[0]["train_loss"])
+        self.assertGreater(max(row["val_pancreas_dice"] for row in history), 0.0)
+        self.assertGreater(max(row["val_mass_dice_pos"] for row in history), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

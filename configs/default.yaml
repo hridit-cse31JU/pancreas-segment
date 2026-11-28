@@ -57,8 +57,10 @@ loss:
 training:
   seed: 42
   epochs: 100
-  learning_rate: 0.001
+  # 3e-4 avoids early activation spikes in unnormalized 19-layer ReLU U-Net under AMP
+  learning_rate: 0.0003
   weight_decay: 0.0
+  max_grad_norm: 1.0
   use_amp: true
   early_stopping_patience: 15
   min_delta: 1.0e-4
