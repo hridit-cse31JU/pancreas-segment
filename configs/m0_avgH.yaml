@@ -1,0 +1,17 @@
+# M0_avgH (Supp.): M0_avg + Exact-Identity Haar Skips (S1-S3) (isolates Haar effect / IPD ctrl)
+base_config: "prac_stage2_base.yaml"
+experiment_name: "m0_avgH"
+
+paths:
+  output_dir: "./outputs/m0_avgH"
+
+model:
+  in_channels: 3
+  downsample_type: "avgpool"
+  use_haar_skip: true
+  use_sabzc: false
+  head_type: "flat_3class"
+  use_delta_hu_bypass: false
+
+loss:
+  type: "flat_3class"

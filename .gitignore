@@ -72,3 +72,6 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Preprocessed NumPy caches
+*.npy

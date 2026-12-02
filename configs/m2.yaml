@@ -1,0 +1,17 @@
+# M2: M1 + 16-slice SA-BZC at L4 & L5 (isolates C3: 2D->2.5D Z-context)
+base_config: "prac_stage2_base.yaml"
+experiment_name: "m2"
+
+paths:
+  output_dir: "./outputs/m2"
+
+model:
+  in_channels: 3
+  downsample_type: "ipd"
+  use_haar_skip: true
+  use_sabzc: true
+  head_type: "flat_3class"
+  use_delta_hu_bypass: false
+
+loss:
+  type: "flat_3class"

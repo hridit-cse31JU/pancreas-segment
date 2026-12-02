@@ -1,0 +1,124 @@
+# Shared Stage-2 configuration defaults for PRAC-2.5D v3.2.6 ablations.
+# Individual experiment configs (m0_hard.yaml .. m4.yaml) inherit from this file
+# via `base_config: "prac_stage2_base.yaml"` and override model/loss/output_dir.
+
+paths:
+  data_root: "./data/Task07_Pancreas"
+  cache_dir: "./outputs/prac_cache"
+  stage1_dir: "./outputs/stage1_localizer"
+  output_dir: "./outputs/prac_stage2"
+  splits_file: "splits.json"
+
+model:
+  architecture: "prac_25d_unet"
+  in_channels: 3
+  encoder_channels: [32, 64, 128, 192]
+  bottleneck_channels: 256
+  groups: 8
+  downsample_type: "ipd"
+  use_haar_skip: true
+  use_sabzc: true
+  sabzc_num_heads: 4
+  sabzc_dropout: 0.1
+  sabzc_num_freqs: 8
+  head_type: "hierarchical_sdf"
+  num_classes: 3
+  use_delta_hu_bypass: false
+  sdf_film_hidden_channels: 16
+  sdf_film_groups: 4
+
+data:
+  target_inplane_spacing_mm: [0.8, 0.8]
+  outlier_dz_min_mm: 1.0
+  outlier_dz_max_mm: 5.0
+  fallback_dz_mm: 2.5
+  hu_clip_min: -150.0
+  hu_clip_max: 300.0
+  hu_windows:
+    - [-120.0, 240.0]
+    - [-40.0, 160.0]
+    - [0.0, 120.0]
+  slab_depth: 16
+  crop_size: [192, 192]
+  tile_stride: 96
+  z_inference_stride: 8
+  z_safety_margin: 2
+  xy_roi_margin_px: 30
+  xy_roi_fallback_margin_px: 48
+  sdf_halo_mm: 30.0
+  sdf_scale_mm: 10.0
+  slabs_per_patient_per_epoch: 2
+  tumor_slab_prob: 0.75
+  tumor_center_jitter_slices: 4
+  batch_size: 2
+  num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+
+augmentation:
+  enabled: true
+  xy_flip_prob: 0.5
+  rotate_90_prob: 0.5
+  scale_range: [0.85, 1.15]
+  elastic_warp: true
+  hu_shift_range: [-10.0, 10.0]
+  delta_hu_scale_jitter: [0.9, 1.1]
+  delta_hu_shift_jitter: [-0.05, 0.05]
+
+splitting:
+  seed: 42
+  train_ratio: 0.70
+  val_ratio: 0.15
+  test_ratio: 0.15
+  stratify_by_mass: true
+
+loss:
+  type: "flat_3class"
+  epsilon: 1.0
+  tversky_alpha: 0.3
+  tversky_beta: 0.7
+  tversky_gamma: 1.33
+  sdf_smooth_l1_beta: 0.2
+  flat_weights:
+    ce: 0.95
+    pancreas_dice: 0.50
+    tumor_focal_tversky: 1.05
+  hierarchical_weights:
+    union: 1.0
+    tumor: 1.5
+    cond_masked: 1.0
+    sdf: 0.4
+    edge: 0.3
+
+training:
+  seed: 42
+  deterministic: true
+  epochs: 80
+  batch_size: 2
+  grad_accum_steps: 2
+  learning_rate: 3.0e-4
+  weight_decay: 1.0e-2
+  warmup_epochs: 5
+  min_lr: 1.0e-6
+  max_grad_norm: 1.0
+  use_amp: true
+  val_epochs: [5, 10]
+  val_interval_after_10: 2
+
+evaluation:
+  tta_4x_xy_flip: true
+  threshold_grid: [0.35, 0.40, 0.45, 0.50, 0.55]
+  postprocessing_vmin_candidates: [0, 15, 30, 50, 100]
+  save_nifti_predictions: true
+  save_visualizations: true
+  max_visualizations: 10
+
+backup:
+  enabled: false
+  remote: "gdrive"
+  drive_folder: ""
+  required: false
+  max_retries: 3
+  retry_delay_seconds: 5.0
+  timeout_seconds: 300.0

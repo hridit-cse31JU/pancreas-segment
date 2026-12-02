@@ -18,6 +18,7 @@ def save_checkpoint(
     scheduler: Optional[Any] = None,
     scaler: Optional[Any] = None,
     epochs_without_improvement: int = 0,
+    extra_state: Optional[dict[str, Any]] = None,
 ) -> Path:
     """Persist full training state so interrupted sessions can resume cleanly."""
     out_path = Path(path)
@@ -34,6 +35,8 @@ def save_checkpoint(
         "config": config,
         "seed": int(seed),
     }
+    if extra_state is not None:
+        payload["extra_state"] = dict(extra_state)
 
     torch.save(payload, str(out_path))
     return out_path

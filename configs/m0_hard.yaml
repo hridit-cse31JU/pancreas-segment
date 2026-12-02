@@ -1,0 +1,17 @@
+# M0_hard: Pipeline-hardened 2D baseline (Stage-1 XY grid + 5-lvl 2D ResConv U-Net + MaxPool, L_flat)
+base_config: "prac_stage2_base.yaml"
+experiment_name: "m0_hard"
+
+paths:
+  output_dir: "./outputs/m0_hard"
+
+model:
+  in_channels: 3
+  downsample_type: "maxpool"
+  use_haar_skip: false
+  use_sabzc: false
+  head_type: "flat_3class"
+  use_delta_hu_bypass: false
+
+loss:
+  type: "flat_3class"

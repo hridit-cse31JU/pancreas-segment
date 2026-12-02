@@ -1,0 +1,17 @@
+# M1: M0_hard + 2D IPD + Exact-Identity Haar Skips (S1-S3) (isolates C2: IPD+Haar)
+base_config: "prac_stage2_base.yaml"
+experiment_name: "m1"
+
+paths:
+  output_dir: "./outputs/m1"
+
+model:
+  in_channels: 3
+  downsample_type: "ipd"
+  use_haar_skip: true
+  use_sabzc: false
+  head_type: "flat_3class"
+  use_delta_hu_bypass: false
+
+loss:
+  type: "flat_3class"

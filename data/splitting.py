@@ -7,7 +7,7 @@ from typing import Any, Optional
 import warnings
 
 import numpy as np
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
 
 from data.preprocessing import (
     extract_patient_id,
@@ -268,4 +268,82 @@ def load_splits(splits_path: str | Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as f:
         payload = json.load(f)
     verify_splits(payload["splits"])
+    return payload
+
+
+def create_kfold_splits(
+    patient_records: list[dict[str, Any]],
+    output_path: Optional[str | Path] = None,
+    n_folds: int = 5,
+    seed: int = 42,
+    stratify_by_mass: bool = True,
+) -> dict[str, Any]:
+    """Create reproducible patient-level k-fold CV splits (Stage-1 OOF & Protocol B).
+
+    Verifies zero patient leakage between train and val inside every fold and
+    exact coverage of ``patient_records`` across all validation folds.
+    """
+    n_total = len(patient_records)
+    if n_folds < 2 or n_total < n_folds:
+        raise ValueError(
+            f"Need at least n_folds={n_folds} patients, got {n_total}."
+        )
+
+    indices = np.arange(n_total)
+    strat_labels = [1 if bool(r.get("has_mass", False)) else 0 for r in patient_records]
+    counts = {lbl: strat_labels.count(lbl) for lbl in set(strat_labels)}
+    use_strat = (
+        bool(stratify_by_mass)
+        and len(counts) >= 2
+        and min(counts.values()) >= int(n_folds)
+    )
+    if stratify_by_mass and not use_strat:
+        warnings.warn(
+            "Insufficient class counts for stratified k-fold split; falling back to KFold.",
+            stacklevel=2,
+        )
+
+    splitter = (
+        StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=int(seed))
+        if use_strat
+        else KFold(n_splits=n_folds, shuffle=True, random_state=int(seed))
+    )
+
+    folds: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    all_val_ids: list[str] = []
+    expected_ids = {r["patient_id"] for r in patient_records}
+
+    for fold_idx, (train_idx, val_idx) in enumerate(splitter.split(indices, strat_labels)):
+        train_recs = [patient_records[int(i)] for i in sorted(train_idx)]
+        val_recs = [patient_records[int(i)] for i in sorted(val_idx)]
+        tr_ids = {r["patient_id"] for r in train_recs}
+        va_ids = {r["patient_id"] for r in val_recs}
+        if tr_ids & va_ids:
+            raise AssertionError(f"Fold {fold_idx} patient leakage detected.")
+        if (tr_ids | va_ids) != expected_ids:
+            raise AssertionError(f"Fold {fold_idx} patient accounting mismatch.")
+        folds[f"fold_{fold_idx}"] = {"train": train_recs, "val": val_recs}
+        all_val_ids.extend(sorted(va_ids))
+
+    if len(all_val_ids) != len(expected_ids) or set(all_val_ids) != expected_ids:
+        raise AssertionError("OOF validation union across folds does not match patient set.")
+
+    payload: dict[str, Any] = {
+        "metadata": {
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "n_folds": int(n_folds),
+            "seed": int(seed),
+            "stratified_applied": bool(use_strat),
+            "total_patients": n_total,
+            "fold_val_counts": {k: len(v["val"]) for k, v in folds.items()},
+        },
+        "folds": folds,
+    }
+
+    if output_path is not None:
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+
     return payload

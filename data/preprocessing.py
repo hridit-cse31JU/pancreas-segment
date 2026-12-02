@@ -22,14 +22,46 @@ class PreprocessConfig:
     target_slice_size: Optional[Tuple[int, int]] = None
 
 
-def load_config(config_path: str | Path) -> dict[str, Any]:
-    """Load a YAML configuration file into a dictionary."""
-    path = Path(config_path)
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge ``override`` into a shallow copy of ``base``."""
+    merged: dict[str, Any] = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dicts(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def _load_config_recursive(path: Path, visited: set[Path]) -> dict[str, Any]:
+    resolved = path.resolve()
+    if resolved in visited:
+        raise ValueError(f"Circular base_config inheritance detected at: {path}")
     if not path.is_file():
         raise FileNotFoundError(f"Configuration file not found: {path}")
+
+    visited.add(resolved)
     with path.open("r", encoding="utf-8") as f:
         config = yaml.safe_load(f) or {}
+
+    base_ref = config.pop("base_config", None)
+    if base_ref:
+        base_path = Path(base_ref)
+        if not base_path.is_absolute():
+            base_path = path.parent / base_path
+        base_cfg = _load_config_recursive(base_path, visited)
+        config = _deep_merge_dicts(base_cfg, config)
     return config
+
+
+def load_config(config_path: str | Path) -> dict[str, Any]:
+    """Load a YAML configuration file into a dictionary.
+
+    Supports optional ``base_config`` inheritance (relative to the child YAML
+    directory) with recursive dictionary merging; existing flat configs without
+    ``base_config`` load identically.
+    """
+    return _load_config_recursive(Path(config_path), visited=set())
 
 
 def resolve_data_root(

@@ -1,0 +1,93 @@
+# Stage-1 2D ResNet18-U-Net Coarse Localizer Configuration (PRAC-2.5D v3.2.6)
+
+experiment_name: "stage1_localizer"
+
+paths:
+  data_root: "./data/Task07_Pancreas"
+  cache_dir: "./outputs/prac_cache"
+  output_dir: "./outputs/stage1_localizer"
+  splits_file: "splits.json"
+  stage1_folds_file: "stage1_5fold_splits.json"
+
+model:
+  architecture: "stage1_resnet18_unet"
+  pretrained: true
+  groups: 8
+  input_size: [256, 256]
+
+data:
+  target_inplane_spacing_mm: [0.8, 0.8]
+  outlier_dz_min_mm: 1.0
+  outlier_dz_max_mm: 5.0
+  fallback_dz_mm: 2.5
+  hu_clip_min: -150.0
+  hu_clip_max: 300.0
+  slices_per_patient_per_epoch: 16
+  positive_slice_ratio: 0.70
+  batch_size: 16
+  num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+  volume_cache_size: 16
+
+augmentation:
+  enabled: true
+  xy_flip_prob: 0.5
+  rotate_90_prob: 0.5
+  scale_range: [0.85, 1.15]
+  shift_frac: 0.10
+  hu_shift_range: [-10.0, 10.0]
+
+splitting:
+  seed: 42
+  n_folds: 5
+  train_ratio: 0.70
+  val_ratio: 0.15
+  test_ratio: 0.15
+  stratify_by_mass: true
+
+loss:
+  type: "stage1_union"
+  dice_weight: 0.5
+  bce_weight: 0.5
+  epsilon: 1.0
+
+training:
+  seed: 42
+  deterministic: true
+  epochs: 35
+  batch_size: 16
+  encoder_lr: 1.0e-4
+  decoder_lr: 3.0e-4
+  weight_decay: 1.0e-2
+  warmup_epochs: 3
+  min_lr: 1.0e-6
+  max_grad_norm: 1.0
+  use_amp: true
+  val_interval: 5
+
+roi:
+  threshold: 0.35
+  retry_threshold: 0.15
+  min_cc_volume_mm3: 500.0
+  z_safety_margin: 2
+  xy_margin_px: 30
+  tile_size: 192
+  tile_stride: 96
+  z_inference_stride: 8
+  slab_depth: 16
+  audit_retry_threshold: 0.25
+  audit_retry_xy_margin_px: 48
+  audit_min_mean_coverage: 0.99
+  audit_min_scan_coverage: 0.95
+  infer_batch_size: 32
+
+backup:
+  enabled: false
+  remote: "gdrive"
+  drive_folder: ""
+  required: false
+  max_retries: 3
+  retry_delay_seconds: 5.0
+  timeout_seconds: 300.0

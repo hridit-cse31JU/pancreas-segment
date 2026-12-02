@@ -1,0 +1,17 @@
+# M4: Complete PRAC-2.5D (M3 + 4th ch delta_HU + Cond(33->1) with delta_HU) (isolates C1: delta_HU physics)
+base_config: "prac_stage2_base.yaml"
+experiment_name: "m4"
+
+paths:
+  output_dir: "./outputs/m4"
+
+model:
+  in_channels: 4
+  downsample_type: "ipd"
+  use_haar_skip: true
+  use_sabzc: true
+  head_type: "hierarchical_sdf"
+  use_delta_hu_bypass: true
+
+loss:
+  type: "hierarchical_5term"

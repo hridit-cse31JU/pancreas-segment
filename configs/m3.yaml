@@ -1,0 +1,17 @@
+# M3: M2 + Union/SDF-FiLM/Cond(32->1)/Edge (no delta_HU) (isolates C4: SDF+Hierarchical)
+base_config: "prac_stage2_base.yaml"
+experiment_name: "m3"
+
+paths:
+  output_dir: "./outputs/m3"
+
+model:
+  in_channels: 3
+  downsample_type: "ipd"
+  use_haar_skip: true
+  use_sabzc: true
+  head_type: "hierarchical_sdf"
+  use_delta_hu_bypass: false
+
+loss:
+  type: "hierarchical_5term"
