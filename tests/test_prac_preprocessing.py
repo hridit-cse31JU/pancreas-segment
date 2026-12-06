@@ -24,6 +24,7 @@ from data.prac_preprocessing import (
     compute_online_3d_sdf_and_edge,
     extract_z_slab_with_valid_mask,
     get_z_slab_plan,
+    load_cached_mask,
     load_cached_patient,
     prepare_patient_cache,
     reconstruct_to_native_grid,
@@ -132,6 +133,82 @@ class TestPRACPreprocessingAndReconstruction(unittest.TestCase):
                 self.assertAlmostEqual(meta["res_zooms"][2], 2.5, places=4)
                 expected_d = max(1, int(round(10 * dz_val / 2.5)))
                 self.assertEqual(ct_zyx.shape[0], expected_d)
+
+    def test_npz_cache_and_legacy_npy_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "data"
+            cache_dir = root / "cache"
+            (data_root / "imagesTr").mkdir(parents=True)
+            (data_root / "labelsTr").mkdir(parents=True)
+            aff = np.diag([0.8, 0.8, 2.5, 1.0])
+
+            vol = np.full((24, 24, 6), 40.0, dtype=np.float32)
+            msk = np.zeros((24, 24, 6), dtype=np.uint8)
+            msk[6:16, 6:16, 1:5] = 1
+            nib.save(nib.Nifti1Image(vol, aff), str(data_root / "imagesTr" / "p_masked.nii.gz"))
+            nib.save(nib.Nifti1Image(msk, aff), str(data_root / "labelsTr" / "p_masked.nii.gz"))
+            nib.save(nib.Nifti1Image(vol, aff), str(data_root / "imagesTr" / "p_unmasked.nii.gz"))
+
+            records = [
+                {
+                    "patient_id": "p_masked",
+                    "image_relpath": "imagesTr/p_masked.nii.gz",
+                    "mask_relpath": "labelsTr/p_masked.nii.gz",
+                },
+                {
+                    "patient_id": "p_unmasked",
+                    "image_relpath": "imagesTr/p_unmasked.nii.gz",
+                    "mask_relpath": None,
+                },
+            ]
+            manifest = prepare_patient_cache(records, data_root, cache_dir, overwrite=True)
+            self.assertEqual(len(manifest), 2)
+            self.assertTrue((cache_dir / "cache_manifest.json").is_file())
+            self.assertTrue((cache_dir / "p_masked.npz").is_file())
+            self.assertTrue((cache_dir / "p_unmasked.npz").is_file())
+            self.assertFalse((cache_dir / "p_masked_ct.npy").exists())
+            self.assertFalse((cache_dir / "p_masked_mask.npy").exists())
+
+            with np.load(cache_dir / "p_unmasked.npz") as data:
+                self.assertEqual(set(data.files), {"ct"})
+
+            ct_m, mask_m, meta_m = load_cached_patient(cache_dir, "p_masked", load_mask=True)
+            self.assertEqual(ct_m.dtype, np.float16)
+            self.assertIsNotNone(mask_m)
+            self.assertEqual(mask_m.dtype, np.uint8)
+            self.assertEqual(meta_m["patient_id"], "p_masked")
+            self.assertTrue(np.array_equal(load_cached_mask(cache_dir, "p_masked"), mask_m))
+
+            ct_nomask, mask_none, _ = load_cached_patient(cache_dir, "p_masked", load_mask=False)
+            self.assertIsNone(mask_none)
+            self.assertTrue(np.array_equal(ct_nomask, ct_m))
+
+            ct_u, mask_u, _ = load_cached_patient(cache_dir, "p_unmasked", load_mask=True)
+            self.assertIsNone(mask_u)
+            self.assertEqual(ct_u.dtype, np.float16)
+
+            # Skip recomputation when overwrite=False
+            manifest_cached = prepare_patient_cache(records, data_root, cache_dir, overwrite=False)
+            self.assertEqual(len(manifest_cached), 2)
+
+            # Legacy _ct.npy / _mask.npy fallback
+            legacy_dir = root / "legacy_cache"
+            legacy_dir.mkdir()
+            np.save(legacy_dir / "leg_001_ct.npy", ct_m)
+            np.save(legacy_dir / "leg_001_mask.npy", mask_m)
+            with (legacy_dir / "leg_001_meta.json").open("w", encoding="utf-8") as f:
+                import json
+                json.dump(meta_m, f)
+
+            ct_leg, mask_leg, meta_leg = load_cached_patient(legacy_dir, "leg_001", load_mask=True)
+            self.assertTrue(np.array_equal(ct_leg, ct_m))
+            self.assertTrue(np.array_equal(mask_leg, mask_m))
+            self.assertEqual(meta_leg["patient_id"], "p_masked")
+            self.assertTrue(np.array_equal(load_cached_mask(legacy_dir, "leg_001"), mask_m))
+
+            _, mask_leg_off, _ = load_cached_patient(legacy_dir, "leg_001", load_mask=False)
+            self.assertIsNone(mask_leg_off)
 
     def test_hu_windows_raw_shift_and_safe_delta_hu(self) -> None:
         # Raw HU shift at window boundary (-125 + 10 = -115 > -120) vs post-norm shift
@@ -425,8 +502,7 @@ class TestPRACDatasetAndSampling(unittest.TestCase):
                 "patient_id": pid,
                 "res_zooms": [0.80, 0.80, 2.5],
             }
-            np.save(cache_dir / f"{pid}_ct.npy", ct)
-            np.save(cache_dir / f"{pid}_mask.npy", mask)
+            np.savez_compressed(cache_dir / f"{pid}.npz", ct=ct, mask=mask)
             with (cache_dir / f"{pid}_meta.json").open("w", encoding="utf-8") as f:
                 import json
                 json.dump(meta, f)
@@ -512,8 +588,9 @@ class TestPRACDatasetAndSampling(unittest.TestCase):
             self.assertTrue((cache_dir / "stage1_5fold_splits.json").is_file())
             self.assertTrue((cache_dir / "protocol_b_5fold_splits.json").is_file())
             self.assertTrue((cache_dir / "cache_manifest.json").is_file())
-            self.assertTrue((cache_dir / "cli_000_ct.npy").is_file())
-            self.assertTrue((cache_dir / "cli_000_mask.npy").is_file())
+            self.assertTrue((cache_dir / "cli_000.npz").is_file())
+            self.assertFalse((cache_dir / "cli_000_ct.npy").exists())
+            self.assertFalse((cache_dir / "cli_000_mask.npy").exists())
             self.assertTrue((cache_dir / "cli_000_meta.json").is_file())
 
 

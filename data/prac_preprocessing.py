@@ -175,7 +175,7 @@ def prepare_patient_cache(
     config: Optional[dict[str, Any]] = None,
     overwrite: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build float16 CT (.npy), uint8 mask (.npy), and meta.json cache for patients."""
+    """Build compressed (.npz: float16 CT + optional uint8 mask) and meta.json cache for patients."""
     root = Path(data_root)
     out_dir = Path(cache_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -193,16 +193,14 @@ def prepare_patient_cache(
     manifest: list[dict[str, Any]] = []
     for rec in patient_records:
         pid = str(rec["patient_id"])
-        ct_file = out_dir / f"{pid}_ct.npy"
-        mask_file = out_dir / f"{pid}_mask.npy"
+        npz_file = out_dir / f"{pid}.npz"
         meta_file = out_dir / f"{pid}_meta.json"
         has_mask = bool(rec.get("mask_relpath"))
 
-        already_cached = (
-            ct_file.is_file()
-            and meta_file.is_file()
-            and ((not has_mask) or mask_file.is_file())
-        )
+        already_cached = npz_file.is_file() and meta_file.is_file()
+        if not overwrite and already_cached and has_mask:
+            with np.load(npz_file) as data:
+                already_cached = "mask" in data
         if not overwrite and already_cached:
             with meta_file.open("r", encoding="utf-8") as f:
                 meta = json.load(f)
@@ -223,9 +221,10 @@ def prepare_patient_cache(
             hu_clip_max=hu_max,
         )
 
-        np.save(ct_file, ct_zyx)
         if mask_zyx is not None:
-            np.save(mask_file, mask_zyx)
+            np.savez_compressed(npz_file, ct=ct_zyx, mask=mask_zyx)
+        else:
+            np.savez_compressed(npz_file, ct=ct_zyx)
         with meta_file.open("w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
         manifest.append(meta)
@@ -242,14 +241,45 @@ def load_cached_patient(
 ) -> Tuple[np.ndarray, Optional[np.ndarray], dict[str, Any]]:
     """Load cached float16 CT, optional uint8 mask, and meta.json for ``patient_id``."""
     cdir = Path(cache_dir)
-    ct_zyx = np.load(cdir / f"{patient_id}_ct.npy")
+    npz_path = cdir / f"{patient_id}.npz"
+    mask_zyx: Optional[np.ndarray] = None
+
+    if npz_path.is_file():
+        with np.load(npz_path) as data:
+            ct_zyx = data["ct"]
+            if load_mask and "mask" in data:
+                mask_zyx = data["mask"]
+    else:
+        ct_zyx = np.load(cdir / f"{patient_id}_ct.npy")
+        mask_path = cdir / f"{patient_id}_mask.npy"
+        if load_mask and mask_path.is_file():
+            mask_zyx = np.load(mask_path)
+
     with (cdir / f"{patient_id}_meta.json").open("r", encoding="utf-8") as f:
         meta = json.load(f)
-    mask_zyx: Optional[np.ndarray] = None
-    mask_path = cdir / f"{patient_id}_mask.npy"
-    if load_mask and mask_path.is_file():
-        mask_zyx = np.load(mask_path)
     return ct_zyx, mask_zyx, meta
+
+
+def load_cached_mask(
+    cache_dir: str | Path,
+    patient_id: str,
+) -> np.ndarray:
+    """Load only the cached uint8 mask for ``patient_id`` (.npz or legacy _mask.npy)."""
+    cdir = Path(cache_dir)
+    npz_path = cdir / f"{patient_id}.npz"
+    if npz_path.is_file():
+        with np.load(npz_path) as data:
+            if "mask" not in data:
+                raise FileNotFoundError(
+                    f"Cached mask missing in '{npz_path}' for patient '{patient_id}'."
+                )
+            return data["mask"]
+    mask_path = cdir / f"{patient_id}_mask.npy"
+    if not mask_path.is_file():
+        raise FileNotFoundError(
+            f"Cached mask not found at '{npz_path}' or '{mask_path}'."
+        )
+    return np.load(mask_path, mmap_mode="r")
 
 
 def reconstruct_to_native_grid(

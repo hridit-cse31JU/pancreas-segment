@@ -143,8 +143,7 @@ class TestStage1ArchitectureAndROI(unittest.TestCase):
             mask[6:14, 210:390, 210:390] = 1
             mask[8:12, 165:175, 220:240] = 2
             meta = {"patient_id": pid, "res_zooms": [0.8, 0.8, 2.5]}
-            np.save(cache_dir / f"{pid}_ct.npy", ct)
-            np.save(cache_dir / f"{pid}_mask.npy", mask)
+            np.savez_compressed(cache_dir / f"{pid}.npz", ct=ct, mask=mask)
             with (cache_dir / f"{pid}_meta.json").open("w", encoding="utf-8") as f:
                 json.dump(meta, f)
 
@@ -300,9 +299,12 @@ class TestStage1FiveFoldOOFAndTrainer(unittest.TestCase):
                 self.assertIn(pid, fold_val_ids)
                 self.assertNotIn(pid, fold_tr_ids)
 
-            # Verify inference-only ROI extraction NEVER touches mask files (delete test masks and verify identical output!)
+            # Verify inference-only ROI extraction NEVER touches mask data (strip mask from test .npz caches!)
             for tid in test_ids:
-                (cache_dir / f"{tid}_mask.npy").unlink()
+                npz_p = cache_dir / f"{tid}.npz"
+                with np.load(npz_p) as data:
+                    ct_only = data["ct"]
+                np.savez_compressed(npz_p, ct=ct_only)
             test_rois_nomask = extract_stage1_rois_inference_only(
                 models=[Stage1ResNet18UNet(pretrained=False, groups=8)],
                 patient_records=splits["splits"]["test"],

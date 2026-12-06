@@ -26,6 +26,7 @@ from data.prac_preprocessing import (
     compute_halo_sizes,
     compute_online_3d_sdf_and_edge,
     get_z_slab_plan,
+    load_cached_mask,
     load_cached_patient,
     sample_2d_spatial_transform_params,
     slice_3d_halo_with_zero_pad,
@@ -337,8 +338,7 @@ class PRACStage2SlabDataset(Dataset):
             pid = str(rec["patient_id"])
             if pid not in self.roi_records:
                 raise KeyError(f"Missing Stage-1 ROI entry for patient '{pid}'.")
-            mask_path = self.cache_dir / f"{pid}_mask.npy"
-            mask_arr = np.load(mask_path, mmap_mode="r")
+            mask_arr = load_cached_mask(self.cache_dir, pid)
             if bool(np.any(mask_arr == 2)):
                 self.tumor_patient_indices.append(idx)
             if bool(np.any(mask_arr >= 1)):
@@ -738,7 +738,7 @@ class Stage1SliceDataset(Dataset):
         self.patient_pos_neg_slices: list[tuple[list[int], list[int]]] = []
         for rec in self.patient_records:
             pid = str(rec["patient_id"])
-            mask_arr = np.load(self.cache_dir / f"{pid}_mask.npy", mmap_mode="r")
+            mask_arr = load_cached_mask(self.cache_dir, pid)
             has_fg = np.any(mask_arr >= 1, axis=(1, 2))
             pos_idx = [int(z) for z in np.where(has_fg)[0]]
             neg_idx = [int(z) for z in np.where(~has_fg)[0]]

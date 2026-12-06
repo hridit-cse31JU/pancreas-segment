@@ -1,4 +1,4 @@
-"""Prepare PRAC-2.5D 0.80 mm disk cache (.npy + meta.json) and patient splits."""
+"""Prepare PRAC-2.5D 0.80 mm disk cache (.npz + meta.json) and patient splits."""
 
 import argparse
 import json
