@@ -6,6 +6,7 @@ Preserves ``evaluation/evaluate.py`` intact for the ``M0_raw`` baseline.
 import csv
 import json
 from pathlib import Path
+import tempfile
 from typing import Any, Optional, Sequence
 
 import numpy as np
@@ -137,71 +138,83 @@ def generate_stage1_oof_and_eval_rois(
         stage1_dir=s1_dir, num_folds=num_folds, config=config, device=device
     )
 
-    # 1. Strict OOF predictions for training patients (each patient predicted ONLY by its held-out fold)
-    prob_volumes: dict[str, np.ndarray] = {}
-    oof_fold_map: dict[str, int] = {}
     train_ids = [str(r["patient_id"]) for r in splits_payload["splits"]["train"]]
+    val_recs = splits_payload["splits"]["val"]
+    val_ids = [str(r["patient_id"]) for r in val_recs]
+    oof_fold_map: dict[str, int] = {}
 
-    for k in range(num_folds):
-        fold_val_recs = folds[f"fold_{k}"]["val"]
-        fold_train_ids = {str(r["patient_id"]) for r in folds[f"fold_{k}"]["train"]}
-        model_k = fold_models[k]
-        for rec in fold_val_recs:
+    with tempfile.TemporaryDirectory(prefix="stage1_oof_probs_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        # Stream per-patient float16 probability maps to disk so peak RAM stays bounded
+        prob_volumes: dict[str, Path] = {}
+
+        # 1. Strict OOF predictions for training patients (each patient predicted ONLY by its held-out fold)
+        for k in range(num_folds):
+            fold_val_recs = folds[f"fold_{k}"]["val"]
+            fold_train_ids = {str(r["patient_id"]) for r in folds[f"fold_{k}"]["train"]}
+            model_k = fold_models[k]
+            for rec in fold_val_recs:
+                pid = str(rec["patient_id"])
+                if pid in fold_train_ids:
+                    raise AssertionError(f"OOF leakage detected for patient '{pid}' in fold {k}.")
+                if pid in oof_fold_map:
+                    raise AssertionError(f"Duplicate OOF patient '{pid}'.")
+                ct_zyx, _, _ = load_cached_patient(cdir, pid, load_mask=False)
+                p_union = predict_stage1_union_prob_volume(
+                    models=model_k,
+                    ct_zyx=ct_zyx,
+                    device=device,
+                    batch_size=infer_bs,
+                    input_size=input_size,
+                    use_amp=use_amp,
+                )
+                prob_path = tmp_dir / f"{pid}_prob.npy"
+                np.save(prob_path, p_union.astype(np.float16))
+                prob_volumes[pid] = prob_path
+                oof_fold_map[pid] = k
+                del ct_zyx, p_union
+
+        if set(oof_fold_map.keys()) != set(train_ids):
+            raise AssertionError(
+                "OOF predictions do not cover exact Protocol-A training patients."
+            )
+
+        # 2. 5-fold ensemble predictions on val (no GT used for predictions)
+        for rec in val_recs:
             pid = str(rec["patient_id"])
-            if pid in fold_train_ids:
-                raise AssertionError(f"OOF leakage detected for patient '{pid}' in fold {k}.")
-            if pid in oof_fold_map:
-                raise AssertionError(f"Duplicate OOF patient '{pid}'.")
             ct_zyx, _, _ = load_cached_patient(cdir, pid, load_mask=False)
-            prob_volumes[pid] = predict_stage1_union_prob_volume(
-                models=model_k,
+            p_union = predict_stage1_union_prob_volume(
+                models=fold_models,
                 ct_zyx=ct_zyx,
                 device=device,
                 batch_size=infer_bs,
                 input_size=input_size,
                 use_amp=use_amp,
             )
-            oof_fold_map[pid] = k
+            prob_path = tmp_dir / f"{pid}_prob.npy"
+            np.save(prob_path, p_union.astype(np.float16))
+            prob_volumes[pid] = prob_path
+            del ct_zyx, p_union
 
-    if set(oof_fold_map.keys()) != set(train_ids):
-        raise AssertionError(
-            "OOF predictions do not cover exact Protocol-A training patients."
+        # 3. Coverage audit on OOF train + val (never touches test)
+        audit_res = audit_stage1_roi_coverage(
+            prob_volumes=prob_volumes,
+            cache_dir=cdir,
+            patient_ids=train_ids + val_ids,
+            threshold=float(roi_cfg.get("threshold", 0.35)),
+            retry_threshold=float(roi_cfg.get("retry_threshold", 0.15)),
+            min_cc_vol_mm3=float(roi_cfg.get("min_cc_volume_mm3", 500.0)),
+            z_margin=int(roi_cfg.get("z_safety_margin", 2)),
+            xy_margin_px=int(roi_cfg.get("xy_margin_px", 30)),
+            tile_size=int(roi_cfg.get("tile_size", 192)),
+            stride=int(roi_cfg.get("tile_stride", 96)),
+            z_inference_stride=int(roi_cfg.get("z_inference_stride", 8)),
+            slab_depth=int(roi_cfg.get("slab_depth", 16)),
+            min_mean_coverage=float(roi_cfg.get("audit_min_mean_coverage", 0.99)),
+            min_scan_coverage=float(roi_cfg.get("audit_min_scan_coverage", 0.95)),
+            audit_retry_threshold=float(roi_cfg.get("audit_retry_threshold", 0.25)),
+            audit_retry_xy_margin_px=int(roi_cfg.get("audit_retry_xy_margin_px", 48)),
         )
-
-    # 2. 5-fold ensemble predictions on val (no GT used for predictions)
-    val_recs = splits_payload["splits"]["val"]
-    val_ids = [str(r["patient_id"]) for r in val_recs]
-    for rec in val_recs:
-        pid = str(rec["patient_id"])
-        ct_zyx, _, _ = load_cached_patient(cdir, pid, load_mask=False)
-        prob_volumes[pid] = predict_stage1_union_prob_volume(
-            models=fold_models,
-            ct_zyx=ct_zyx,
-            device=device,
-            batch_size=infer_bs,
-            input_size=input_size,
-            use_amp=use_amp,
-        )
-
-    # 3. Coverage audit on OOF train + val (never touches test)
-    audit_res = audit_stage1_roi_coverage(
-        prob_volumes=prob_volumes,
-        cache_dir=cdir,
-        patient_ids=train_ids + val_ids,
-        threshold=float(roi_cfg.get("threshold", 0.35)),
-        retry_threshold=float(roi_cfg.get("retry_threshold", 0.15)),
-        min_cc_vol_mm3=float(roi_cfg.get("min_cc_volume_mm3", 500.0)),
-        z_margin=int(roi_cfg.get("z_safety_margin", 2)),
-        xy_margin_px=int(roi_cfg.get("xy_margin_px", 30)),
-        tile_size=int(roi_cfg.get("tile_size", 192)),
-        stride=int(roi_cfg.get("tile_stride", 96)),
-        z_inference_stride=int(roi_cfg.get("z_inference_stride", 8)),
-        slab_depth=int(roi_cfg.get("slab_depth", 16)),
-        min_mean_coverage=float(roi_cfg.get("audit_min_mean_coverage", 0.99)),
-        min_scan_coverage=float(roi_cfg.get("audit_min_scan_coverage", 0.95)),
-        audit_retry_threshold=float(roi_cfg.get("audit_retry_threshold", 0.25)),
-        audit_retry_xy_margin_px=int(roi_cfg.get("audit_retry_xy_margin_px", 48)),
-    )
 
     train_rois: dict[str, dict[str, Any]] = {}
     for pid in train_ids:

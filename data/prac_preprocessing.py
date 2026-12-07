@@ -865,7 +865,7 @@ def build_roi_coverage_mask(
 
 
 def audit_stage1_roi_coverage(
-    prob_volumes: dict[str, np.ndarray],
+    prob_volumes: dict[str, np.ndarray | str | Path],
     cache_dir: str | Path,
     patient_ids: Sequence[str],
     threshold: float = 0.35,
@@ -899,7 +899,12 @@ def audit_stage1_roi_coverage(
         coverages: dict[str, float] = {}
         for pid in patient_ids:
             ct_zyx, mask_zyx, meta = load_cached_patient(cdir, pid, load_mask=True)
-            p_union = prob_volumes[pid]
+            prob_entry = prob_volumes[pid]
+            p_union = (
+                np.load(prob_entry)
+                if isinstance(prob_entry, (str, Path))
+                else prob_entry
+            )
             roi = extract_stage1_roi_and_delta_hu(
                 p_union_zyx=p_union,
                 hu_raw_zyx=ct_zyx,
@@ -927,6 +932,8 @@ def audit_stage1_roi_coverage(
                     )
                     cov = float(np.sum(tum & roi_mask) / tum_sum)
                     coverages[pid] = cov
+                    del roi_mask
+            del p_union, ct_zyx, mask_zyx
 
         cov_vals = list(coverages.values())
         mean_cov = float(np.mean(cov_vals)) if cov_vals else 1.0

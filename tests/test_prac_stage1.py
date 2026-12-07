@@ -162,6 +162,63 @@ class TestStage1ArchitectureAndROI(unittest.TestCase):
             self.assertEqual(audit["selected_params"]["xy_margin_px"], 48)
             self.assertGreaterEqual(audit["mean_coverage"], 0.99)
 
+    def test_coverage_audit_disk_backed_float16_matches_in_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            prob_dir = root / "probs"
+            cache_dir.mkdir()
+            prob_dir.mkdir()
+
+            rng = np.random.default_rng(7)
+            in_mem_probs: dict[str, np.ndarray] = {}
+            disk_probs: dict[str, Path | str] = {}
+
+            # Patient 1: triggers retry/auto-widening across multiple audit candidates
+            pid1 = "disk_001"
+            ct1 = rng.normal(75.0, 15.0, size=(24, 420, 420)).astype(np.float16)
+            mask1 = np.zeros((24, 420, 420), dtype=np.uint8)
+            mask1[6:14, 210:390, 210:390] = 1
+            mask1[8:12, 165:175, 220:240] = 2
+            np.savez_compressed(cache_dir / f"{pid1}.npz", ct=ct1, mask=mask1)
+            with (cache_dir / f"{pid1}_meta.json").open("w", encoding="utf-8") as f:
+                json.dump({"patient_id": pid1, "res_zooms": [0.8, 0.8, 2.5]}, f)
+            p1 = np.zeros((24, 420, 420), dtype=np.float32)
+            p1[6:14, 210:390, 210:390] = 0.80
+            in_mem_probs[pid1] = p1
+            p1_path = prob_dir / f"{pid1}_prob.npy"
+            np.save(p1_path, p1.astype(np.float16))
+            disk_probs[pid1] = p1_path
+
+            # Patient 2: captured on first pass; verify str path input as well
+            pid2 = "disk_002"
+            ct2 = rng.normal(90.0, 20.0, size=(24, 240, 240)).astype(np.float16)
+            mask2 = np.zeros((24, 240, 240), dtype=np.uint8)
+            mask2[6:14, 70:140, 70:140] = 1
+            mask2[8:12, 90:115, 90:115] = 2
+            np.savez_compressed(cache_dir / f"{pid2}.npz", ct=ct2, mask=mask2)
+            with (cache_dir / f"{pid2}_meta.json").open("w", encoding="utf-8") as f:
+                json.dump({"patient_id": pid2, "res_zooms": [0.8, 0.8, 2.5]}, f)
+            p2 = np.zeros((24, 240, 240), dtype=np.float32)
+            p2[6:14, 70:140, 70:140] = 0.75
+            in_mem_probs[pid2] = p2
+            p2_path = prob_dir / f"{pid2}_prob.npy"
+            np.save(p2_path, p2.astype(np.float16))
+            disk_probs[pid2] = str(p2_path)
+
+            patient_ids = [pid1, pid2]
+            audit_mem = audit_stage1_roi_coverage(
+                prob_volumes=in_mem_probs,
+                cache_dir=cache_dir,
+                patient_ids=patient_ids,
+            )
+            audit_disk = audit_stage1_roi_coverage(
+                prob_volumes=disk_probs,
+                cache_dir=cache_dir,
+                patient_ids=patient_ids,
+            )
+            self.assertEqual(audit_disk, audit_mem)
+
 
 class TestStage1FiveFoldOOFAndTrainer(unittest.TestCase):
     """End-to-end synthetic Stage-1 5-fold training, resume, OOF ROI, and GT isolation."""
