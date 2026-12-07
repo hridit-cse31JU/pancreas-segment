@@ -1,0 +1,12 @@
+{
+  "id": "yaseenarafathridit/prac-experiment-runner",
+  "title": "prac-experiment-runner",
+  "code_file": "run_experiment.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": []
+}

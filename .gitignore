@@ -75,3 +75,7 @@ Thumbs.db
 
 # Preprocessed NumPy caches
 *.npy
+
+# Kaggle CLI downloaded outputs
+kaggle_outputs/
+
