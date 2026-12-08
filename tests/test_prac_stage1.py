@@ -13,7 +13,10 @@ import torch
 from data.prac_dataset import create_stage1_train_dataloader
 from data.prac_preprocessing import (
     audit_stage1_roi_coverage,
+    build_roi_coverage_mask,
+    extract_largest_3d_cc_mask,
     extract_stage1_roi_and_delta_hu,
+    extract_valid_3d_cc_mask,
     prepare_patient_cache,
 )
 from data.preprocessing import load_config
@@ -131,6 +134,53 @@ class TestStage1ArchitectureAndROI(unittest.TestCase):
         self.assertEqual((roi_fb["z_start"], roi_fb["z_end"]), (0, 23))
         self.assertEqual(roi_fb["bbox_yxyx"], [0, 239, 0, 239])
         self.assertGreater(len(roi_fb["tiles"]), 1)
+
+    def test_roi_extraction_keeps_multiple_valid_components_and_ignores_specks(self) -> None:
+        hu = np.full((32, 360, 360), 85.0, dtype=np.float32)
+        res_zooms = (0.8, 0.8, 2.5)  # 1.6 mm^3 / voxel
+        voxel_vol = 1.6
+        min_cc_vol = 500.0
+
+        p_union = np.zeros_like(hu)
+        # Larger decoy blob >= 500 mm^3: 8 * 30 * 30 = 7200 voxels = 11520 mm^3
+        p_union[4:12, 40:70, 40:70] = 0.85
+        # Smaller separated pancreas/tumor blob >= 500 mm^3: 6 * 15 * 15 = 1350 voxels = 2160 mm^3
+        p_union[16:22, 240:255, 240:255] = 0.75
+        # Tiny noise speck < 500 mm^3 far away: 2 * 5 * 5 = 50 voxels = 80 mm^3
+        p_union[0:2, 330:335, 330:335] = 0.90
+
+        roi = extract_stage1_roi_and_delta_hu(
+            p_union,
+            hu,
+            res_zooms,
+            threshold=0.35,
+            retry_threshold=0.15,
+            min_cc_vol_mm3=min_cc_vol,
+        )
+        self.assertFalse(roi["localization_failed"])
+        self.assertAlmostEqual(roi["used_threshold"], 0.35)
+        self.assertEqual(roi["bbox_yxyx"], [40, 254, 40, 254])
+        self.assertEqual((roi["z_start"], roi["z_end"]), (2, 23))
+        self.assertAlmostEqual(roi["cc_volume_mm3"], (7200 + 1350) * voxel_vol)
+
+        roi_mask = build_roi_coverage_mask(hu.shape, roi, tile_size=192, slab_depth=16)
+        self.assertTrue(roi_mask[4:12, 40:70, 40:70].all())
+        self.assertTrue(roi_mask[16:22, 240:255, 240:255].all())
+        self.assertFalse(roi_mask[0:2, 330:335, 330:335].any())
+
+        # Verify fallback when non-empty mask has no component >= min_cc_vol_mm3
+        sub_mask = np.zeros((8, 16, 16), dtype=bool)
+        sub_mask[1:3, 2:5, 2:5] = True  # 18 voxels = 28.8 mm^3
+        sub_mask[5:6, 10:12, 10:12] = True  # 4 voxels = 6.4 mm^3
+        self.assertTrue(
+            np.array_equal(
+                extract_valid_3d_cc_mask(sub_mask, voxel_vol, min_cc_vol),
+                extract_largest_3d_cc_mask(sub_mask),
+            )
+        )
+        self.assertFalse(
+            np.any(extract_valid_3d_cc_mask(np.zeros_like(sub_mask), voxel_vol, min_cc_vol))
+        )
 
     def test_coverage_audit_auto_widens_when_below_99_percent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

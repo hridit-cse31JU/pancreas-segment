@@ -406,6 +406,33 @@ def extract_largest_3d_cc_mask(binary_mask: np.ndarray) -> np.ndarray:
     return cc == largest
 
 
+def extract_valid_3d_cc_mask(
+    binary_mask: np.ndarray,
+    voxel_vol_mm3: float,
+    min_cc_vol_mm3: float,
+) -> np.ndarray:
+    """Keep union of 26-connected 3D components with volume >= min_cc_vol_mm3.
+
+    Falls back to ``extract_largest_3d_cc_mask`` if ``binary_mask`` is non-empty
+    but no single component reaches ``min_cc_vol_mm3``.
+    """
+    mask = np.asarray(binary_mask, dtype=bool)
+    if not np.any(mask):
+        return np.zeros_like(mask, dtype=bool)
+    cc, _ = ndimage_label(mask, structure=_CONN_26)
+    counts = np.bincount(cc.ravel())
+    counts[0] = 0
+    component_vols_mm3 = counts.astype(np.float64) * float(voxel_vol_mm3)
+    valid_labels = np.flatnonzero(
+        (np.arange(counts.size) > 0) & (component_vols_mm3 >= float(min_cc_vol_mm3))
+    )
+    if valid_labels.size == 0:
+        return extract_largest_3d_cc_mask(mask)
+    keep = np.zeros(counts.size, dtype=bool)
+    keep[valid_labels] = True
+    return keep[cc]
+
+
 def compute_z_active_interval(
     z_min: int,
     z_max: int,
@@ -779,12 +806,16 @@ def extract_stage1_roi_and_delta_hu(
     voxel_vol_mm3 = float(np.prod([float(v) for v in res_zooms[:3]]))
 
     used_threshold = float(threshold)
-    cc_mask = extract_largest_3d_cc_mask(p_union_zyx > used_threshold)
+    cc_mask = extract_valid_3d_cc_mask(
+        p_union_zyx > used_threshold, voxel_vol_mm3, min_cc_vol_mm3
+    )
     cc_vol_mm3 = float(cc_mask.sum()) * voxel_vol_mm3
 
     if cc_vol_mm3 < float(min_cc_vol_mm3):
         used_threshold = float(retry_threshold)
-        cc_mask = extract_largest_3d_cc_mask(p_union_zyx > used_threshold)
+        cc_mask = extract_valid_3d_cc_mask(
+            p_union_zyx > used_threshold, voxel_vol_mm3, min_cc_vol_mm3
+        )
         cc_vol_mm3 = float(cc_mask.sum()) * voxel_vol_mm3
 
     if not np.any(cc_mask):
