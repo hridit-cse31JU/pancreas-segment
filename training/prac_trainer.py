@@ -852,12 +852,16 @@ class Stage2Trainer:
         self.head_type = self.model.config.head_type
         self.use_sabzc = bool(self.model.config.use_sabzc)
 
+        loss_type = str(config.get("loss", {}).get("type", "flat_3class")).lower()
+        self.compute_sdf = loss_type != "flat_3class"
+
         self.train_loader: DataLoader = create_stage2_train_dataloader(
             train_records=self.train_records,
             cache_dir=self.cache_dir,
             roi_records=self.train_rois,
             config=self.config,
             device=self.device,
+            compute_sdf=self.compute_sdf,
         )
         self.criterion = build_prac_loss_from_config(config)
         self.optimizer = torch.optim.AdamW(
@@ -1067,9 +1071,16 @@ class Stage2Trainer:
                 writer.writeheader()
             writer.writerow(row)
 
-    def fit(self) -> dict[str, Any]:
+    def fit(self, stop_epoch: Optional[int] = None) -> dict[str, Any]:
+        if stop_epoch is not None and int(stop_epoch) < 1:
+            raise ValueError(f"stop_epoch must be >= 1, got {stop_epoch}.")
+        end_epoch = (
+            self.epochs
+            if stop_epoch is None
+            else min(self.epochs, int(stop_epoch))
+        )
         history: list[dict[str, Any]] = []
-        for epoch in range(self.start_epoch, self.epochs + 1):
+        for epoch in range(self.start_epoch, end_epoch + 1):
             train_loss, opt_steps = self._train_one_epoch(epoch)
             current_lr = float(self.optimizer.param_groups[0]["lr"])
             self.scheduler.step()

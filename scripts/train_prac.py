@@ -44,6 +44,12 @@ def main() -> None:
         help="Run mandatory 1-batch dry-run measuring params, peak VRAM, and step time.",
     )
     parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument(
+        "--stop-epoch",
+        type=int,
+        default=None,
+        help="Optional epoch cap to stop early without altering the --epochs cosine LR horizon.",
+    )
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--restore-from-drive", action="store_true")
     parser.add_argument("--backup-required", action="store_true")
@@ -136,7 +142,7 @@ def main() -> None:
     elif args.restore_from_drive and restored_ckpt is not None and restored_ckpt.is_file():
         trainer.resume(restored_ckpt)
 
-    results = trainer.fit()
+    results = trainer.fit(stop_epoch=args.stop_epoch)
     print(
         f"[{exp_name}] Training complete. Best Val Tumor Dice: "
         f"{results['best_val_tumor_dice']:.4f} "

@@ -442,6 +442,151 @@ class TestPRACEndToEndPipeline(unittest.TestCase):
             finally:
                 sys.argv = old_argv
 
+    def test_stop_epoch_and_compute_sdf_skip(self) -> None:
+        from unittest.mock import patch
+        from data.prac_dataset import PRACStage2SlabDataset
+        from data.prac_preprocessing import extract_stage1_roi_and_delta_hu
+
+        set_prac_seed(42, deterministic=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "Task07_Pancreas"
+            cache_dir = root / "prac_cache"
+            (data_root / "imagesTr").mkdir(parents=True)
+            (data_root / "labelsTr").mkdir(parents=True)
+
+            affine = np.diag([-0.8, -0.8, 2.5, 1.0])
+            rng = np.random.default_rng(7)
+            for idx in range(4):
+                pid = f"msd_{idx:03d}"
+                vol = rng.normal(-20.0, 20.0, size=(64, 64, 18)).astype(np.float32)
+                msk = np.zeros((64, 64, 18), dtype=np.uint8)
+                msk[16:48, 16:48, 3:15] = 1
+                msk[24:36, 24:36, 6:11] = 2
+                vol[msk == 1] = 95.0
+                vol[msk == 2] = 40.0
+                nib.save(nib.Nifti1Image(vol, affine), str(data_root / "imagesTr" / f"{pid}.nii.gz"))
+                nib.save(nib.Nifti1Image(msk, affine), str(data_root / "labelsTr" / f"{pid}.nii.gz"))
+
+            splits = create_patient_splits(
+                data_root, cache_dir / "splits.json", train_ratio=0.50, val_ratio=0.25, test_ratio=0.25, seed=42
+            )
+            all_recs, _ = discover_labelled_patients(data_root)
+            prepare_patient_cache(all_recs, data_root, cache_dir, overwrite=True)
+
+            rois: dict[str, dict] = {}
+            for rec in all_recs:
+                pid = rec["patient_id"]
+                with np.load(cache_dir / f"{pid}.npz") as npz_d:
+                    ct = npz_d["ct"]
+                    msk = npz_d["mask"]
+                with (cache_dir / f"{pid}_meta.json").open("r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                rois[pid] = extract_stage1_roi_and_delta_hu(
+                    p_union_zyx=(msk >= 1).astype(np.float32),
+                    hu_raw_zyx=ct,
+                    res_zooms=meta["res_zooms"],
+                    tile_size=32,
+                    stride=16,
+                    min_cc_vol_mm3=50.0,
+                )
+
+            cfg_m0 = load_config(CONFIGS_DIR / "m0_hard.yaml")
+            cfg_m0["model"]["encoder_channels"] = [8, 16, 24, 32]
+            cfg_m0["model"]["bottleneck_channels"] = 32
+            cfg_m0["model"]["groups"] = 4
+            cfg_m0["data"]["crop_size"] = [32, 32]
+            cfg_m0["data"]["tile_stride"] = 16
+            cfg_m0["data"]["sdf_halo_mm"] = 8.0
+            cfg_m0["data"]["slabs_per_patient_per_epoch"] = 1
+            cfg_m0["data"]["batch_size"] = 2
+            cfg_m0["data"]["num_workers"] = 0
+            cfg_m0["data"]["pin_memory"] = False
+            cfg_m0["training"]["epochs"] = 10
+            cfg_m0["training"]["batch_size"] = 2
+            cfg_m0["training"]["grad_accum_steps"] = 1
+            cfg_m0["training"]["use_amp"] = False
+            cfg_m0["training"]["val_epochs"] = [5, 10]
+
+            train_recs = splits["splits"]["train"]
+            val_recs = splits["splits"]["val"]
+
+            ds_sdf = PRACStage2SlabDataset(
+                train_recs, cache_dir, rois, cfg_m0, is_train=True, compute_sdf=True
+            )
+            ds_nosdf = PRACStage2SlabDataset(
+                train_recs, cache_dir, rois, cfg_m0, is_train=True, compute_sdf=False
+            )
+            sample_sdf = ds_sdf[(0, True, 12345)]
+            with patch(
+                "data.prac_dataset.compute_online_3d_sdf_and_edge",
+                side_effect=AssertionError("Should not compute 3D SDF when compute_sdf=False"),
+            ):
+                sample_nosdf = ds_nosdf[(0, True, 12345)]
+
+            self.assertEqual(set(sample_nosdf.keys()), set(sample_sdf.keys()))
+            self.assertTrue(torch.equal(sample_nosdf["image"], sample_sdf["image"]))
+            self.assertTrue(torch.equal(sample_nosdf["mask"], sample_sdf["mask"]))
+            self.assertEqual(sample_nosdf["s_gt"].shape, sample_sdf["s_gt"].shape)
+            self.assertEqual(sample_nosdf["y_edge"].shape, sample_sdf["y_edge"].shape)
+            self.assertEqual(sample_nosdf["s_gt"].dtype, torch.float32)
+            self.assertEqual(sample_nosdf["y_edge"].dtype, torch.float32)
+            self.assertEqual(float(sample_nosdf["s_gt"].abs().max().item()), 0.0)
+            self.assertEqual(float(sample_nosdf["y_edge"].abs().max().item()), 0.0)
+            self.assertTrue(torch.isfinite(sample_nosdf["image"]).all().item())
+
+            out_dir = root / "m0_stop_resume"
+            tr1 = Stage2Trainer(
+                model=build_stage2_model_from_config(cfg_m0),
+                train_records=train_recs,
+                val_records=val_recs,
+                train_rois=rois,
+                val_rois=rois,
+                cache_dir=cache_dir,
+                data_root=data_root,
+                config=cfg_m0,
+                output_dir=out_dir,
+                device=torch.device("cpu"),
+                splits_path=cache_dir / "splits.json",
+            )
+            self.assertFalse(tr1.compute_sdf)
+            self.assertFalse(tr1.train_loader.dataset.compute_sdf)
+            res1 = tr1.fit(stop_epoch=2)
+            self.assertEqual([r["epoch"] for r in res1["history"]], [1, 2])
+            self.assertAlmostEqual(res1["history"][1]["lr"], 3e-4 * (2.0 / 5.0), places=8)
+            ckpt = torch.load(out_dir / "last_checkpoint.pth", map_location="cpu", weights_only=False)
+            self.assertEqual(int(ckpt["epoch"]), 2)
+            self.assertEqual(int(ckpt["scheduler_state_dict"]["lr_lambdas"][0]["total_epochs"]), 10)
+
+            tr2 = Stage2Trainer(
+                model=build_stage2_model_from_config(cfg_m0),
+                train_records=train_recs,
+                val_records=val_recs,
+                train_rois=rois,
+                val_rois=rois,
+                cache_dir=cache_dir,
+                data_root=data_root,
+                config=cfg_m0,
+                output_dir=out_dir,
+                device=torch.device("cpu"),
+                splits_path=cache_dir / "splits.json",
+            )
+            tr2.resume(out_dir / "last_checkpoint.pth")
+            self.assertEqual(tr2.start_epoch, 3)
+            res2 = tr2.fit(stop_epoch=4)
+            self.assertEqual([r["epoch"] for r in res2["history"]], [3, 4])
+            self.assertAlmostEqual(res2["history"][1]["lr"], 3e-4 * (4.0 / 5.0), places=8)
+
+            # Verify full-size M0_hard vs M4 param counts and compute_sdf flags
+            full_m0_cfg = load_config(CONFIGS_DIR / "m0_hard.yaml")
+            full_m4_cfg = load_config(CONFIGS_DIR / "m4.yaml")
+            full_m0_model = build_stage2_model_from_config(full_m0_cfg)
+            full_m4_model = build_stage2_model_from_config(full_m4_cfg)
+            self.assertEqual(sum(p.numel() for p in full_m0_model.parameters()), 7_024_707)
+            self.assertEqual(sum(p.numel() for p in full_m4_model.parameters()), 8_379_629)
+            self.assertNotEqual(full_m0_cfg["loss"]["type"], "hierarchical_5term")
+            self.assertEqual(full_m4_cfg["loss"]["type"], "hierarchical_5term")
+
 
 if __name__ == "__main__":
     unittest.main()

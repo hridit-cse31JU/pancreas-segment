@@ -287,6 +287,7 @@ class PRACStage2SlabDataset(Dataset):
         config: dict[str, Any],
         is_train: bool = True,
         cache_size: int = 16,
+        compute_sdf: bool = True,
     ) -> None:
         self.patient_records = list(patient_records)
         self.cache_dir = Path(cache_dir)
@@ -294,6 +295,7 @@ class PRACStage2SlabDataset(Dataset):
         self.config = config
         self.is_train = bool(is_train)
         self.cache_size = max(1, int(cache_size))
+        self.compute_sdf = bool(compute_sdf)
 
         model_cfg = config.get("model", {})
         data_cfg = config.get("data", {})
@@ -444,10 +446,12 @@ class PRACStage2SlabDataset(Dataset):
         if grid_h != grid_w:
             raise ValueError(f"Expected square crop, got {self.crop_size}.")
 
+        y_z_start = z0 - h_z if self.compute_sdf else z0
+        y_z_end = z0 + self.slab_depth + h_z if self.compute_sdf else z0 + self.slab_depth
         y_ext = slice_3d_halo_with_zero_pad(
             mask_zyx,
-            z0 - h_z,
-            z0 + self.slab_depth + h_z,
+            y_z_start,
+            y_z_end,
             y0 - h_xy,
             y0 + crop_h + h_xy,
             x0 - h_xy,
@@ -511,16 +515,24 @@ class PRACStage2SlabDataset(Dataset):
             dhu_scale = 1.0
             dhu_shift = 0.0
 
-        y_crop, s_gt, y_edge = compute_online_3d_sdf_and_edge(
-            y_ext=y_ext,
-            valid_z=valid_z,
-            h_z=h_z,
-            h_xy=h_xy,
-            dz=dz,
-            crop_size=self.crop_size,
-            inplane_mm=self.inplane_mm,
-            sdf_scale_mm=self.sdf_scale_mm,
-        )
+        if self.compute_sdf:
+            y_crop, s_gt, y_edge = compute_online_3d_sdf_and_edge(
+                y_ext=y_ext,
+                valid_z=valid_z,
+                h_z=h_z,
+                h_xy=h_xy,
+                dz=dz,
+                crop_size=self.crop_size,
+                inplane_mm=self.inplane_mm,
+                sdf_scale_mm=self.sdf_scale_mm,
+            )
+        else:
+            y_crop = y_ext[:, h_xy : h_xy + crop_h, h_xy : h_xy + crop_w].astype(
+                np.int64, copy=True
+            )
+            y_crop[~valid_z] = 0
+            s_gt = np.zeros((self.slab_depth, crop_h, crop_w), dtype=np.float32)
+            y_edge = np.zeros((self.slab_depth, crop_h, crop_w), dtype=np.float32)
 
         ct_raw_crop = ct_raw_ext[:, h_xy : h_xy + crop_h, h_xy : h_xy + crop_w]
         ct_windows = build_hu_windows(ct_raw_crop, delta_hu=delta_hu_shift)
@@ -578,6 +590,7 @@ def create_stage2_train_dataloader(
     roi_records: dict[str, dict[str, Any]],
     config: dict[str, Any],
     device: Optional[torch.device] = None,
+    compute_sdf: bool = True,
 ) -> DataLoader:
     """Build Stage-2 training DataLoader with PRACSlabBatchSampler."""
     data_cfg = config.get("data", {})
@@ -590,6 +603,7 @@ def create_stage2_train_dataloader(
         config=config,
         is_train=True,
         cache_size=int(data_cfg.get("volume_cache_size", 16)),
+        compute_sdf=compute_sdf,
     )
 
     batch_size = int(train_cfg.get("batch_size", data_cfg.get("batch_size", 2)))
